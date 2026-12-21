@@ -1208,7 +1208,7 @@
                                             stroke="currentColor" stroke-width="2">
                                             <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
                                         </svg>
-                                        Argon2id KDF
+                                        scrypt KDF
                                     </span>
                                     <span class="about-meta-pill">
                                         <svg viewBox="0 0 24 24" width="14" height="14" fill="none"
@@ -1286,11 +1286,12 @@
                                     </svg>
                                 </div>
                                 <div class="about-card-content">
-                                    <h3>Argon2id Key Derivation</h3>
+                                    <h3>scrypt Key Derivation</h3>
                                     <p>
-                                        Master password derivation is hardened via <strong>Argon2id</strong>, the winner
-                                        of the Password Hashing Competition. It provides superior resistance against GPU
-                                        and specialized ASIC brute-force hardware attacks.
+                                        Master password and recovery key derivation are hardened via memory-hard
+                                        <strong>scrypt</strong> (<code>N=16384, r=8, p=1</code>) using Node.js
+                                        built-in <code>crypto</code>. It provides strong resistance against GPU and
+                                        specialized ASIC brute-force hardware attacks.
                                     </p>
                                 </div>
                             </div>
@@ -1554,7 +1555,7 @@
 
                             <div class="about-legal-footer">
                                 <div class="about-copyright">
-                                    © 2026 CrypticLocker Technologies. All rights reserved.
+                                    © 2026 CrypticLocker Technologies. Licensed under GNU GPL v3.0.
                                 </div>
                             </div>
 

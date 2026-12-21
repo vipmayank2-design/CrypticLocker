@@ -4,7 +4,8 @@
 
 | Version | Supported          |
 | :------ | :----------------- |
-| 1.0.x   | ✅ Active support  |
+| 1.1.x   | ✅ Active support  |
+| 1.0.x   | ⚠️ Upgrade to 1.1.x recommended |
 
 ## Reporting a Vulnerability
 
@@ -31,8 +32,8 @@ We will credit reporters (with permission) in the release notes.
 ### Key Management
 - Master password is never stored — only the derived key is used in memory
 - Vault Master Key (VMK) is encrypted with the Password Unlock Key (PUK)
-- Recovery key uses PBKDF2 with 100,000 iterations (SHA-512)
-- In-memory keys are scrubbed on vault lock, app blur/timeout, or session destruction
+- Recovery key (`CKRV-...`) uses `scrypt` (`N=16384, r=8, p=1`, 32-byte salt) to wrap the Vault Master Key
+- In-memory keys are scrubbed on vault lock, app blur/timeout, USB unplug, or session destruction
 
 ### File Formats
 - `.clvault` — Full vault backup archive (encrypted, tamper-evident)
@@ -42,6 +43,7 @@ We will credit reporters (with permission) in the release notes.
 - Progressive lockout ladder after failed unlock attempts (exponential cooldown)
 - Auto-lock on configurable idle timeout
 - Auto-lock on OS sleep/screen-lock events
+- Optional USB 2-Factor Unlock (Master Password + 120-byte `CLKEY1` keyfile via HMAC-SHA256 + `scrypt`) with Auto-Lock on USB Unplug
 - Danger Zone vault deletion requires 3-step verification with password challenge
 
 ## What CrypticLocker Does NOT Protect Against
@@ -58,7 +60,7 @@ In the interest of transparency, CrypticLocker does **not** protect against:
 
 - We regularly run `npm audit` to check for known vulnerabilities in dependencies
 - All cryptographic operations use Node.js built-in modules — no third-party crypto libraries
-- Electron security best practices: `contextIsolation: true`, `nodeIntegration: false`
+- Electron security best practices: `contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`
 
 ## Responsible Disclosure
 

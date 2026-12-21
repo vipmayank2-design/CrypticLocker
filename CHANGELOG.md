@@ -28,7 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - AES-256-GCM file and folder encryption with per-file unique 96-bit IVs
 - scrypt key derivation (N=16384, r=8, p=1) for master password hashing
 - Vault Master Key (VMK) envelope architecture with dual-key encryption
-- 256-bit recovery key system with PBKDF2 (100,000 iterations, SHA-512)
+- 256-bit recovery key system (`CKRV-...`) using `scrypt` key derivation (`N=16384, r=8, p=1`)
 - Progressive lockout ladder with exponential cooldown after failed attempts
 - Auto-lock on idle timeout (configurable) and OS sleep/screen-lock events
 - In-memory key scrubbing on vault lock and session destruction

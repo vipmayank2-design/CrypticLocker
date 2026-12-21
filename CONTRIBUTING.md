@@ -30,7 +30,7 @@ Thank you for your interest in contributing to CrypticLocker! This document prov
    ```bash
    npm test
    ```
-   Expected output: All 16 test suites should pass.
+   Expected output: All 17 test suites should pass.
 
 ## 📋 How to Contribute
 
@@ -53,7 +53,7 @@ Thank you for your interest in contributing to CrypticLocker! This document prov
    git checkout -b feature/your-feature-name
    ```
 2. Make your changes
-3. Ensure **all 16 test suites pass**:
+3. Ensure **all 17 test suites pass**:
    ```bash
    npm test
    ```
@@ -95,9 +95,9 @@ For security-related code changes:
 
 ## 🧪 Testing
 
-- All changes must pass the existing 16 test suites
+- All changes must pass the existing 17 test suites
 - New features should include appropriate tests in `test-all.js`
-- Test suites cover: syntax validation, cryptography, lockout system, import/export, quarantine, settings, UI formatting, I/O acceleration, empty states, and capsule engine
+- Test suites cover: syntax validation, cryptography, lockout system, import/export, quarantine, settings, UI formatting, I/O acceleration, empty states, capsule engine, and USB 2-Factor unlock
 
 ## 📝 Commit Message Convention
 
