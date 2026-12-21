@@ -50,7 +50,11 @@ function createSession() {
 
         openedAt: null,
 
-        version: null
+        version: null,
+
+        activeUsbKeyPath: null,
+
+        activeUsbKeyId: null
 
     };
 
@@ -105,6 +109,58 @@ function getVaultMasterKey() {
 }
 
 /**
+ * Stores metadata of the active USB 2FA keyfile used to unlock this session.
+ * Never stores the secret key bytes — only path and non-secret keyId.
+ */
+function setActiveUsbKey(keyFilePath, keyId) {
+
+    if (!session) {
+        throw new Error('SESSION_NOT_CREATED');
+    }
+
+    session.activeUsbKeyPath =
+        typeof keyFilePath === 'string' && keyFilePath.length > 0
+            ? keyFilePath
+            : null;
+
+    session.activeUsbKeyId =
+        typeof keyId === 'string' && keyId.length > 0
+            ? keyId
+            : null;
+
+}
+
+/**
+ * Clears active USB 2FA keyfile metadata (e.g. when 2FA is disabled).
+ */
+function clearActiveUsbKey() {
+
+    if (!session) {
+        return;
+    }
+
+    session.activeUsbKeyPath = null;
+    session.activeUsbKeyId = null;
+
+}
+
+/**
+ * Returns active USB 2FA keyfile metadata or null.
+ */
+function getActiveUsbKey() {
+
+    if (!session || !session.activeUsbKeyPath) {
+        return null;
+    }
+
+    return {
+        path: session.activeUsbKeyPath,
+        keyId: session.activeUsbKeyId
+    };
+
+}
+
+/**
  * Destroys runtime session.
  */
 function destroySession() {
@@ -135,6 +191,12 @@ module.exports = Object.freeze({
 
     setVaultMasterKey,
 
-    getVaultMasterKey
+    getVaultMasterKey,
+
+    setActiveUsbKey,
+
+    clearActiveUsbKey,
+
+    getActiveUsbKey
 
 });

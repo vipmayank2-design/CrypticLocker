@@ -227,6 +227,32 @@ const forgotPasswordContainer =
         'forgotPasswordContainer'
     );
 
+const usb2faUnlockPanel =
+    document.getElementById('usb2faUnlockPanel');
+
+const usb2faStatusBadge =
+    document.getElementById('usb2faStatusBadge');
+
+const usb2faStatusText =
+    document.getElementById('usb2faStatusText');
+
+const usb2faMatchesList =
+    document.getElementById('usb2faMatchesList');
+
+const usb2faRefreshButton =
+    document.getElementById('usb2faRefreshButton');
+
+const usb2faBrowseButton =
+    document.getElementById('usb2faBrowseButton');
+
+const forgot2faNotice =
+    document.getElementById('forgot2faNotice');
+
+let vaultTwoFactorEnabled = false;
+let selectedUsbKeyPath = null;
+let detectedUsbKeyfiles = [];
+let pendingAuthNotice = null;
+
 
 /* =========================================
    CURRENT SCREEN MODE
@@ -378,8 +404,10 @@ async function initializeApp() {
 
         if (exists) {
 
+            await refreshAuthMode(true);
+
             showUnlockScreen(
-                !!successMessage
+                !!successMessage || !!pendingAuthNotice
             );
 
         } else {
@@ -419,6 +447,205 @@ function hideAllScreens() {
             'none';
     }
 
+    if (usb2faUnlockPanel) {
+        usb2faUnlockPanel.style.display =
+            'none';
+    }
+
+    if (forgot2faNotice) {
+        forgot2faNotice.style.display =
+            'none';
+    }
+
+}
+
+/* =========================================
+   USB 2-FACTOR UNLOCK HELPERS
+========================================= */
+
+async function refreshAuthMode(applyNotice = false) {
+    try {
+        if (
+            !window.crypticLocker ||
+            typeof window.crypticLocker.getAuthMode !== 'function'
+        ) {
+            vaultTwoFactorEnabled = false;
+            return;
+        }
+
+        const mode = await window.crypticLocker.getAuthMode();
+        vaultTwoFactorEnabled = !!(mode && mode.twoFactorEnabled === true);
+
+        if (applyNotice && mode && mode.pendingNotice && mode.pendingNotice.message) {
+            pendingAuthNotice = mode.pendingNotice;
+            formError.style.color =
+                mode.pendingNotice.type === 'warning'
+                    ? 'var(--warning-light)'
+                    : mode.pendingNotice.type === 'danger'
+                        ? 'var(--danger)'
+                        : 'var(--primary-light)';
+            formError.textContent = mode.pendingNotice.message;
+        }
+    } catch (err) {
+        console.error('Unable to read vault auth mode:', err);
+        vaultTwoFactorEnabled = false;
+    }
+}
+
+function setUsbBadge(state, label) {
+    if (!usb2faStatusBadge) return;
+    usb2faStatusBadge.classList.remove('connected', 'missing');
+    if (state === 'connected') {
+        usb2faStatusBadge.classList.add('connected');
+    } else if (state === 'missing') {
+        usb2faStatusBadge.classList.add('missing');
+    }
+    usb2faStatusBadge.textContent = label;
+}
+
+function renderUsbKeyfileChoices() {
+    if (!usb2faMatchesList) return;
+    usb2faMatchesList.innerHTML = '';
+
+    const matching = detectedUsbKeyfiles.filter(k => k.matchesVault);
+    if (matching.length <= 1) {
+        usb2faMatchesList.hidden = true;
+        return;
+    }
+
+    usb2faMatchesList.hidden = false;
+    matching.forEach(item => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'usb-2fa-match-item' + (selectedUsbKeyPath === item.path ? ' selected' : '');
+
+        const pathSpan = document.createElement('span');
+        pathSpan.className = 'usb-2fa-match-path';
+        pathSpan.textContent = `${item.driveLabel || ''} · ${item.fileName}`;
+        pathSpan.setAttribute('data-tooltip', item.path);
+
+        const tagSpan = document.createElement('span');
+        tagSpan.className = 'usb-2fa-match-tag';
+        tagSpan.textContent = selectedUsbKeyPath === item.path ? 'Selected' : 'Use';
+
+        btn.appendChild(pathSpan);
+        btn.appendChild(tagSpan);
+
+        btn.addEventListener('click', () => {
+            selectedUsbKeyPath = item.path;
+            if (usb2faStatusText) {
+                usb2faStatusText.textContent = `Using ${item.path}`;
+            }
+            setUsbBadge('connected', 'Key Detected');
+            renderUsbKeyfileChoices();
+        });
+
+        usb2faMatchesList.appendChild(btn);
+    });
+}
+
+async function scanForUnlockUsbKeyfile() {
+    if (!vaultTwoFactorEnabled || !usb2faUnlockPanel) {
+        return;
+    }
+
+    setUsbBadge('', 'Scanning...');
+    if (usb2faStatusText) {
+        usb2faStatusText.textContent = 'Scanning connected USB drives for CrypticLocker.clkey...';
+    }
+    if (usb2faRefreshButton) usb2faRefreshButton.disabled = true;
+
+    try {
+        if (
+            !window.crypticLocker ||
+            typeof window.crypticLocker.scanUsbKeyfiles !== 'function'
+        ) {
+            setUsbBadge('missing', 'Unavailable');
+            return;
+        }
+
+        const result = await window.crypticLocker.scanUsbKeyfiles();
+        detectedUsbKeyfiles = Array.isArray(result?.keyfiles) ? result.keyfiles : [];
+
+        const matching = detectedUsbKeyfiles.filter(k => k.matchesVault);
+        if (matching.length > 0) {
+            const stillPresent = matching.find(k => k.path === selectedUsbKeyPath);
+            const chosen = stillPresent || matching[0];
+            selectedUsbKeyPath = chosen.path;
+            setUsbBadge('connected', 'Key Detected');
+            if (usb2faStatusText) {
+                usb2faStatusText.textContent = `${chosen.driveLabel || 'USB Drive'} · ${chosen.fileName}`;
+            }
+        } else {
+            // Keep manually selected path only if nothing was auto-detected previously
+            if (!selectedUsbKeyPath) {
+                setUsbBadge('missing', 'Not Detected');
+                if (usb2faStatusText) {
+                    usb2faStatusText.textContent =
+                        'Insert your USB pen drive or click Browse .clkey to select your keyfile.';
+                }
+            }
+        }
+
+        renderUsbKeyfileChoices();
+    } catch (err) {
+        console.error('USB keyfile scan failed:', err);
+        setUsbBadge('missing', 'Scan Failed');
+        if (usb2faStatusText) {
+            usb2faStatusText.textContent =
+                'Could not scan USB drives automatically. Click Browse .clkey to select your keyfile.';
+        }
+    } finally {
+        if (usb2faRefreshButton) usb2faRefreshButton.disabled = false;
+    }
+}
+
+if (usb2faRefreshButton) {
+    usb2faRefreshButton.addEventListener('click', () => {
+        selectedUsbKeyPath = null;
+        formError.textContent = '';
+        void scanForUnlockUsbKeyfile();
+    });
+}
+
+if (usb2faBrowseButton) {
+    usb2faBrowseButton.addEventListener('click', async () => {
+        if (
+            !window.crypticLocker ||
+            typeof window.crypticLocker.selectUsbKeyfile !== 'function'
+        ) {
+            return;
+        }
+
+        usb2faBrowseButton.disabled = true;
+        try {
+            const result = await window.crypticLocker.selectUsbKeyfile();
+            if (!result) return;
+            if (result.canceled) return;
+
+            if (!result.success || !result.keyfile) {
+                formError.style.color = 'var(--danger)';
+                formError.textContent = result.message || 'Invalid USB keyfile selected.';
+                return;
+            }
+
+            selectedUsbKeyPath = result.keyfile.path;
+            setUsbBadge('connected', 'Key Selected');
+            if (usb2faStatusText) {
+                usb2faStatusText.textContent =
+                    `${result.keyfile.driveLabel || 'Selected'} · ${result.keyfile.fileName}`;
+            }
+            if (usb2faMatchesList) usb2faMatchesList.hidden = true;
+            formError.textContent = '';
+            password.focus();
+        } catch (err) {
+            console.error('Failed to browse USB keyfile:', err);
+            formError.style.color = 'var(--danger)';
+            formError.textContent = 'Unable to open USB keyfile selector.';
+        } finally {
+            usb2faBrowseButton.disabled = false;
+        }
+    });
 }
 
 /* =========================================
@@ -562,7 +789,9 @@ function showUnlockScreen(
         'Welcome back';
 
     screenDescription.textContent =
-        'Enter your master password to unlock your vault.';
+        vaultTwoFactorEnabled
+            ? 'Enter your master password and connect your USB key drive to unlock your vault.'
+            : 'Enter your master password to unlock your vault.';
 
 
     confirmPasswordGroup.style.display =
@@ -573,6 +802,11 @@ function showUnlockScreen(
 
     requirementsSection.style.display =
         'none';
+
+    if (usb2faUnlockPanel) {
+        usb2faUnlockPanel.style.display =
+            vaultTwoFactorEnabled ? 'flex' : 'none';
+    }
 
 
     password.placeholder =
@@ -594,7 +828,9 @@ function showUnlockScreen(
 
 
     securityText.textContent =
-        'Encrypted locally. Protected privately.';
+        vaultTwoFactorEnabled
+            ? '2-Factor Mode active: Master Password + USB keyfile required.'
+            : 'Encrypted locally. Protected privately.';
 
 
     if (!preserveMessage) {
@@ -605,12 +841,18 @@ function showUnlockScreen(
 
     }
 
+    pendingAuthNotice = null;
+
     password.value = '';
 
     confirmPassword.value = '';
 
 
     password.focus();
+
+    if (vaultTwoFactorEnabled) {
+        void scanForUnlockUsbKeyfile();
+    }
 
     checkAndApplyLockout();
 
@@ -649,6 +891,11 @@ function showForgotPasswordScreen() {
 
     forgotPasswordContainer.style.display =
         'none';
+
+    if (forgot2faNotice) {
+        forgot2faNotice.style.display =
+            vaultTwoFactorEnabled ? 'block' : 'none';
+    }
 
     recoveryKeyInput.focus();
 
@@ -925,12 +1172,19 @@ forgotPasswordSubmitButton.addEventListener(
         forgotPasswordSubmitButtonText.textContent =
             'Reset Password';
 
-        showUnlockScreen();
+        if (result.twoFactorDisabled) {
+            vaultTwoFactorEnabled = false;
+            selectedUsbKeyPath = null;
+            detectedUsbKeyfiles = [];
+        }
+
+        showUnlockScreen(true);
 
         formError.style.color =
             'var(--success)';
 
         formError.textContent =
+            result.message ||
             'Password reset successfully. Log in using your new password.';
 
 
@@ -1196,6 +1450,15 @@ async function handleUnlockVault() {
 
     }
 
+    if (vaultTwoFactorEnabled && !selectedUsbKeyPath) {
+
+        formError.textContent =
+            'Connect your USB key drive or click Browse .clkey to select your keyfile.';
+
+        return;
+
+    }
+
 
     setButtonLoading(
         'Unlocking...'
@@ -1206,7 +1469,10 @@ async function handleUnlockVault() {
 
         const result =
             await window.crypticLocker
-                .unlockVault(value);
+                .unlockVault(
+                    value,
+                    vaultTwoFactorEnabled ? selectedUsbKeyPath : null
+                );
 
 
         /*
@@ -1225,6 +1491,11 @@ async function handleUnlockVault() {
             if (result.locked && result.remainingSeconds > 0) {
                 startLockoutCountdown(result.remainingSeconds);
                 return;
+            }
+
+            if (result.code === 'USB_KEY_UNREADABLE' || result.code === 'USB_KEY_MISMATCH' || result.code === 'USB_KEY_REQUIRED') {
+                selectedUsbKeyPath = null;
+                void scanForUnlockUsbKeyfile();
             }
 
             formError.textContent =
@@ -1508,11 +1779,15 @@ if (importVaultButton) {
 
                     setImportInProgress(false);
 
+                    await refreshAuthMode(false);
+
                     // Show success on the unlock screen
                     showUnlockScreen(true);
 
                     formError.style.color = 'var(--success)';
-                    formError.textContent = 'Vault imported successfully! Enter your master password to unlock.';
+                    formError.textContent = vaultTwoFactorEnabled
+                        ? 'Vault imported successfully! Enter your master password and connect your USB keyfile to unlock.'
+                        : 'Vault imported successfully! Enter your master password to unlock.';
 
                 } else if (result && result.errorCode === 'INSUFFICIENT_STORAGE') {
 

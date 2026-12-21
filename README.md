@@ -69,10 +69,13 @@ Built with **AES-256-GCM** encryption and **scrypt** key derivation, the same cr
 - Interactive acceleration tier selection
 
 ### 🛡️ Security Hardening
+- Optional **USB 2-Factor Unlock Mode** (`Master Password + USB Keyfile .clkey`) — keep password-only Normal Mode or enable cryptographic 2FA
+- **Auto-Lock on USB Unplug** toggle (immediately wipes the in-memory key and locks when the pen drive is removed)
 - Progressive lockout after failed password attempts (exponential cooldown)
 - Auto-lock on idle timeout and OS sleep/screen-lock events
 - Quarantine system for detecting and recovering orphaned encrypted files
 - Vault integrity checking
+- Offline **What's New** release notes and manual browser-only **Check for Updates** link (zero background network calls)
 
 ### 🎨 Clean Interface
 - Dark, Light, and System theme support
@@ -167,7 +170,7 @@ npm install
 # Run in development mode
 npm start
 
-# Run the test suite (16 test suites)
+# Run the test suite (17 test suites)
 npm test
 ```
 
@@ -206,6 +209,8 @@ CrypticLocker/
 │   │   └── vaultCrypto.js          # AES-256-GCM cipher engine
 │   ├── session/
 │   │   └── sessionManager.js       # Session & auto-lock state
+│   ├── usb/
+│   │   └── usbKeyManager.js        # Cross-platform USB 2FA manager
 │   └── vault/
 │       └── vaultPackage.js         # .clvault export/import engine
 ├── src/
@@ -217,7 +222,7 @@ CrypticLocker/
 │   └── index.html                  # Login & setup interface
 ├── main.js                         # Electron main process & IPC
 ├── preload.js                      # Context bridge security layer
-├── test-all.js                     # 16 automated test suites
+├── test-all.js                     # 17 automated test suites
 ├── package.json                    # Build config & metadata
 ├── LICENSE                         # GPL-3.0
 ├── CONTRIBUTING.md                 # Contribution guide
@@ -248,7 +253,7 @@ Contributions are welcome! Please read our [Contributing Guide](CONTRIBUTING.md)
 ### Quick Start
 1. Fork the repository
 2. Create a feature branch: `git checkout -b feature/my-feature`
-3. Make your changes and ensure all 16 tests pass: `npm test`
+3. Make your changes and ensure all 17 tests pass: `npm test`
 4. Submit a pull request
 
 ### Security Issues

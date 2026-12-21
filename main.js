@@ -22,6 +22,8 @@ const vaultPackage =
     require('./core/vault/vaultPackage');
 const capsulePackage =
     require('./core/capsule/capsulePackage');
+const usbKeyManager =
+    require('./core/usb/usbKeyManager');
 const {
     Transform,
     Writable
@@ -104,6 +106,10 @@ const cancelledVaultOperations =
 */
 
 let pendingLoginSuccessMessage = null;
+let pendingLoginNotice = null;
+let usbUnplugWatchTimer = null;
+let usbWatchCheckInFlight = false;
+const USB_WATCH_INTERVAL_MS = 2000;
 
 
 /* =========================================
@@ -278,9 +284,13 @@ const DEFAULT_APPLICATION_SETTINGS = {
 
     lockOnSleep: true,
 
+    autoLockOnUsbRemove: true,
+
     theme: 'dark',
 
-    launchAtStartup: false
+    launchAtStartup: false,
+
+    lastSeenVersion: ''
 
 };
 
@@ -432,6 +442,13 @@ function normalizeApplicationSettings(
                 : DEFAULT_APPLICATION_SETTINGS
                     .lockOnSleep,
 
+        autoLockOnUsbRemove:
+            typeof source.autoLockOnUsbRemove ===
+                'boolean'
+                ? source.autoLockOnUsbRemove
+                : DEFAULT_APPLICATION_SETTINGS
+                    .autoLockOnUsbRemove,
+
         theme:
             source.theme === 'light' ||
                 source.theme === 'dark' ||
@@ -445,7 +462,15 @@ function normalizeApplicationSettings(
                 'boolean'
                 ? source.launchAtStartup
                 : DEFAULT_APPLICATION_SETTINGS
-                    .launchAtStartup
+                    .launchAtStartup,
+
+        lastSeenVersion:
+            typeof source.lastSeenVersion ===
+                'string' &&
+                source.lastSeenVersion.trim().length <= 32
+                ? source.lastSeenVersion.trim()
+                : DEFAULT_APPLICATION_SETTINGS
+                    .lastSeenVersion
 
     };
 
@@ -11552,10 +11577,266 @@ ipcMain.handle(
 
 
 /* =========================================
+   USB 2FA HELPERS & UNPLUG WATCHER
+========================================= */
+
+function setPendingLoginNotice(type, message) {
+    if (typeof message !== 'string' || message.length === 0) {
+        pendingLoginNotice = null;
+        return;
+    }
+    pendingLoginNotice = {
+        type: type === 'warning' || type === 'danger' ? type : 'info',
+        message
+    };
+}
+
+function consumePendingLoginNotice() {
+    const notice = pendingLoginNotice;
+    pendingLoginNotice = null;
+    return notice;
+}
+
+async function readVaultConfig() {
+    const raw = await fs.readFile(getVaultConfigPath(), 'utf8');
+    return JSON.parse(raw);
+}
+
+async function writeVaultConfigAtomic(config) {
+    const temporaryPath = path.join(getVaultDirectory(), 'vault.tmp');
+    await fs.writeFile(
+        temporaryPath,
+        JSON.stringify(config, null, 2),
+        { encoding: 'utf8', flag: 'w' }
+    );
+    await fs.rename(temporaryPath, getVaultConfigPath());
+}
+
+function extractPasswordVmkPackage(config) {
+    return {
+        iv: Buffer.from(config.password.vmk.iv, 'base64'),
+        authTag: Buffer.from(config.password.vmk.authTag, 'base64'),
+        encryptedVMK: Buffer.from(config.password.vmk.encrypted, 'base64')
+    };
+}
+
+function buildPasswordConfigSection(saltBuffer, vmkPackage) {
+    return {
+        algorithm: 'scrypt',
+        salt: saltBuffer.toString('base64'),
+        N: CONSTANTS.SCRYPT.N,
+        r: CONSTANTS.SCRYPT.R,
+        p: CONSTANTS.SCRYPT.P,
+        vmk: {
+            iv: vmkPackage.iv.toString('base64'),
+            authTag: vmkPackage.authTag.toString('base64'),
+            encrypted: vmkPackage.encryptedVMK.toString('base64')
+        }
+    };
+}
+
+function createAuthFailure(code, message) {
+    const err = new Error(message);
+    err.code = code;
+    return err;
+}
+
+async function resolvePasswordUnlockKey(config, password, keyFilePath = null, options = {}) {
+    const salt = Buffer.from(config.password.salt, 'base64');
+    const twoFactorEnabled = usbKeyManager.isTwoFactorConfigEnabled(config);
+
+    if (!twoFactorEnabled) {
+        return {
+            unlockKey: vaultCrypto.derivePasswordKey(password, salt),
+            twoFactor: false,
+            keyId: null,
+            keyFilePath: null,
+            keySecret: null
+        };
+    }
+
+    const activeUsb = sessionManager.getActiveUsbKey();
+    const effectivePath =
+        (typeof keyFilePath === 'string' && keyFilePath.trim().length > 0)
+            ? keyFilePath.trim()
+            : (activeUsb ? activeUsb.path : null);
+
+    if (!effectivePath) {
+        throw createAuthFailure(
+            'USB_KEY_REQUIRED',
+            'Connect your USB key drive and select CrypticLocker.clkey.'
+        );
+    }
+
+    let parsed;
+    try {
+        parsed = await usbKeyManager.readAndParseKeyfile(effectivePath);
+    } catch (err) {
+        throw createAuthFailure(
+            'USB_KEY_UNREADABLE',
+            usbKeyManager.getFriendlyKeyfileError(err)
+        );
+    }
+
+    if (!vaultCrypto.keyIdsMatch(parsed.keyId, config.twoFactor.keyId)) {
+        parsed.secret.fill(0);
+        throw createAuthFailure(
+            'USB_KEY_MISMATCH',
+            'This USB keyfile does not belong to this vault.'
+        );
+    }
+
+    try {
+        const unlockKey = vaultCrypto.deriveTwoFactorPasswordKey(
+            password,
+            parsed.secret,
+            salt
+        );
+
+        const keepSecret = options && options.retainKeySecret === true;
+        return {
+            unlockKey,
+            twoFactor: true,
+            keyId: parsed.keyId,
+            keyFilePath: effectivePath,
+            keySecret: keepSecret ? Buffer.from(parsed.secret) : null
+        };
+    } finally {
+        parsed.secret.fill(0);
+    }
+}
+
+function stopUsbUnplugWatcher() {
+    if (usbUnplugWatchTimer) {
+        clearInterval(usbUnplugWatchTimer);
+        usbUnplugWatchTimer = null;
+    }
+    usbWatchCheckInFlight = false;
+}
+
+async function lockVaultForUsbUnplug() {
+    try {
+        if (!sessionManager.isUnlocked()) {
+            stopUsbUnplugWatcher();
+            return;
+        }
+
+        clearVaultSession();
+        setPendingLoginNotice(
+            'warning',
+            'Vault locked automatically because your USB key drive was unplugged.'
+        );
+
+        console.log('CrypticLocker locked the vault because the USB keyfile was removed.');
+
+        if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send(
+                'vault:session-locked',
+                { reason: 'usb-unplugged' }
+            );
+        }
+    } catch (error) {
+        console.error('Unable to process USB unplug lock:', error);
+    }
+}
+
+function startUsbUnplugWatcher() {
+    stopUsbUnplugWatcher();
+
+    if (!sessionManager.isUnlocked() || !sessionManager.getActiveUsbKey()) {
+        return;
+    }
+
+    usbUnplugWatchTimer = setInterval(async () => {
+        if (usbWatchCheckInFlight) {
+            return;
+        }
+        usbWatchCheckInFlight = true;
+        try {
+            if (!sessionManager.isUnlocked()) {
+                stopUsbUnplugWatcher();
+                return;
+            }
+
+            const activeUsb = sessionManager.getActiveUsbKey();
+            if (!activeUsb) {
+                stopUsbUnplugWatcher();
+                return;
+            }
+
+            const settings = await readApplicationSettings();
+            if (settings.autoLockOnUsbRemove !== true) {
+                stopUsbUnplugWatcher();
+                return;
+            }
+
+            try {
+                const info = await usbKeyManager.inspectKeyfile(
+                    activeUsb.path,
+                    activeUsb.keyId
+                );
+                if (!info.valid || !info.matchesVault) {
+                    await lockVaultForUsbUnplug();
+                }
+            } catch {
+                await lockVaultForUsbUnplug();
+            }
+        } catch (err) {
+            console.error('USB unplug check failed:', err);
+        } finally {
+            usbWatchCheckInFlight = false;
+        }
+    }, USB_WATCH_INTERVAL_MS);
+
+    if (typeof usbUnplugWatchTimer.unref === 'function') {
+        usbUnplugWatchTimer.unref();
+    }
+}
+
+async function syncUsbUnplugWatcher(settingsOverride = null) {
+    try {
+        const settings = settingsOverride || await readApplicationSettings();
+        if (
+            settings.autoLockOnUsbRemove === true &&
+            sessionManager.isUnlocked() &&
+            sessionManager.getActiveUsbKey()
+        ) {
+            startUsbUnplugWatcher();
+        } else {
+            stopUsbUnplugWatcher();
+        }
+    } catch (err) {
+        console.error('Unable to sync USB unplug watcher:', err);
+    }
+}
+
+function buildUsbDriveHintLabel(targetDir) {
+    const cleanDir = String(targetDir || '').trim();
+    if (!cleanDir) {
+        return 'USB Drive';
+    }
+    const parsedRoot = path.parse(cleanDir).root;
+    if (process.platform === 'win32' && parsedRoot) {
+        return `USB Drive (${parsedRoot})`;
+    }
+    const base = path.basename(cleanDir) || parsedRoot || cleanDir;
+    return base;
+}
+
+function isPathInsideVaultDirectory(targetPath) {
+    const vaultDir = path.resolve(getVaultDirectory());
+    const resolvedTarget = path.resolve(targetPath);
+    const relative = path.relative(vaultDir, resolvedTarget);
+    return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+}
+
+/* =========================================
    CLEAR VAULT SESSION
 ========================================= */
 
 function clearVaultSession() {
+
+    stopUsbUnplugWatcher();
 
     sessionManager.destroySession();
 
@@ -11606,6 +11887,8 @@ async function lockVaultForSystemSleep() {
             AES key Buffer before removing it.
         */
 
+        stopUsbUnplugWatcher();
+
         sessionManager.destroySession();
 
 
@@ -11654,13 +11937,17 @@ async function lockVaultForSystemSleep() {
    UNLOCK VAULT
 ========================================= */
 
-async function unlockVault(password) {
+async function unlockVault(password, keyFilePath = null) {
 
     if (
         typeof password !== 'string' ||
         password.length === 0
     ) {
-        return false;
+        return {
+            success: false,
+            code: 'INVALID_CREDENTIALS',
+            message: 'Enter your master password.'
+        };
     }
 
 
@@ -11671,70 +11958,50 @@ async function unlockVault(password) {
 
     try {
 
-        const configData =
-            await fs.readFile(
-                getVaultConfigPath(),
-                'utf8'
-            );
+        const config = await readVaultConfig();
+        const twoFactorEnabled = usbKeyManager.isTwoFactorConfigEnabled(config);
 
-
-        const config =
-            JSON.parse(configData);
-
-
-        const salt =
-            Buffer.from(
-                config.password.salt,
-                'base64'
-            );
-
-
-        passwordUnlockKey =
-            vaultCrypto.derivePasswordKey(
+        let keyInfo;
+        try {
+            keyInfo = await resolvePasswordUnlockKey(
+                config,
                 password,
-                salt
+                keyFilePath
             );
+        } catch (authError) {
+            return {
+                success: false,
+                code: authError.code || 'USB_KEY_UNREADABLE',
+                message: authError.message || 'Unable to read USB keyfile.'
+            };
+        }
 
-        const iv =
-            Buffer.from(
-                config.password.vmk.iv,
-                'base64'
-            );
+        passwordUnlockKey = keyInfo.unlockKey;
 
-        const authTag =
-            Buffer.from(
-                config.password.vmk.authTag,
-                'base64'
-            );
+        const passwordPackage = extractPasswordVmkPackage(config);
 
-        const ciphertext =
-            Buffer.from(
-                config.password.vmk.encrypted,
-                'base64'
-            );
-
-        const passwordPackage = {
-
-            iv,
-
-            authTag,
-
-            encryptedVMK: ciphertext
-
-        };
-
-        vaultMasterKey =
-            vaultCrypto.decryptVaultMasterKey(
-                passwordPackage,
-                passwordUnlockKey
-            );
+        try {
+            vaultMasterKey =
+                vaultCrypto.decryptVaultMasterKey(
+                    passwordPackage,
+                    passwordUnlockKey
+                );
+        } catch {
+            return {
+                success: false,
+                code: 'INVALID_CREDENTIALS',
+                message: twoFactorEnabled
+                    ? 'Incorrect master password or USB keyfile.'
+                    : 'Incorrect master password.'
+            };
+        }
 
 
         /*
             Remove any previous session key.
         */
 
-        sessionManager.destroySession();
+        clearVaultSession();
 
         sessionManager.createSession();
 
@@ -11748,18 +12015,28 @@ async function unlockVault(password) {
             vaultMasterKey
         );
 
+        if (keyInfo.twoFactor) {
+            sessionManager.setActiveUsbKey(
+                keyInfo.keyFilePath,
+                keyInfo.keyId
+            );
+            await syncUsbUnplugWatcher();
+        }
 
-        /*
-            Wipe temporary key buffer.
-        */
 
-
-        return true;
+        return {
+            success: true,
+            twoFactor: keyInfo.twoFactor
+        };
 
 
     } catch {
 
-        return false;
+        return {
+            success: false,
+            code: 'UNLOCK_ERROR',
+            message: 'Unable to unlock the vault.'
+        };
 
     } finally {
 
@@ -12149,7 +12426,8 @@ async function checkVaultIntegrity() {
 
 async function changeMasterPassword(
     currentPassword,
-    newPassword
+    newPassword,
+    keyFilePath = null
 ) {
 
     if (
@@ -12200,74 +12478,35 @@ async function changeMasterPassword(
 
     }
 
-    let currentPasswordUnlockKey =
-        null;
-
-    let vaultMasterKey =
-        null;
-
-    let newPasswordUnlockKey =
-        null;
+    let currentPasswordUnlockKey = null;
+    let vaultMasterKey = null;
+    let newPasswordUnlockKey = null;
+    let activeKeySecret = null;
 
     try {
 
-        /*
-            STEP 1
+        const config = await readVaultConfig();
 
-            Read vault.json
-        */
-
-        const configData =
-            await fs.readFile(
-                getVaultConfigPath(),
-                'utf8'
-            );
-
-        const config =
-            JSON.parse(
-                configData
-            );
-
-        /*
-            Derive key from
-            CURRENT password.
-        */
-        const passwordSalt =
-            Buffer.from(
-                config.password.salt,
-                'base64'
-            );
-
-        currentPasswordUnlockKey =
-            vaultCrypto.derivePasswordKey(
+        let keyInfo;
+        try {
+            keyInfo = await resolvePasswordUnlockKey(
+                config,
                 currentPassword,
-                passwordSalt
+                keyFilePath,
+                { retainKeySecret: true }
             );
+        } catch (authError) {
+            return {
+                success: false,
+                code: authError.code,
+                message: authError.message || 'Connect your USB key drive to change your password.'
+            };
+        }
 
-        /*
-            Decrypt SAME VMK.
-        */
-        const passwordPackage = {
+        currentPasswordUnlockKey = keyInfo.unlockKey;
+        activeKeySecret = keyInfo.keySecret;
 
-            iv:
-                Buffer.from(
-                    config.password.vmk.iv,
-                    'base64'
-                ),
-
-            authTag:
-                Buffer.from(
-                    config.password.vmk.authTag,
-                    'base64'
-                ),
-
-            encryptedVMK:
-                Buffer.from(
-                    config.password.vmk.encrypted,
-                    'base64'
-                )
-
-        };
+        const passwordPackage = extractPasswordVmkPackage(config);
 
         try {
 
@@ -12283,144 +12522,54 @@ async function changeMasterPassword(
 
                 success: false,
 
-                message:
-                    'Incorrect current password.'
+                message: keyInfo.twoFactor
+                    ? 'Incorrect current password or USB keyfile.'
+                    : 'Incorrect current password.'
 
             };
 
         }
 
-        /*
-            Generate NEW salt.
-        */
-        const newPasswordSalt =
-            crypto.randomBytes(
-                CONSTANTS.SCRYPT.SALT_LENGTH
-            );
+        const newPasswordSalt = vaultCrypto.generateSalt();
 
-        /*
-            Derive NEW password key.
-        */
-        newPasswordUnlockKey =
-            vaultCrypto.derivePasswordKey(
+        newPasswordUnlockKey = keyInfo.twoFactor
+            ? vaultCrypto.deriveTwoFactorPasswordKey(
+                newPassword,
+                activeKeySecret,
+                newPasswordSalt
+            )
+            : vaultCrypto.derivePasswordKey(
                 newPassword,
                 newPasswordSalt
             );
 
-        /*
-            Encrypt SAME VMK
-            using NEW password.
-        */
         const newPasswordPackage =
             vaultCrypto.encryptVaultMasterKey(
                 vaultMasterKey,
                 newPasswordUnlockKey
             );
 
-        /*
-            Replace ONLY the
-            password section.
-        */
-        config.password = {
-
-            algorithm: "scrypt",
-
-            salt:
-                newPasswordSalt.toString(
-                    'base64'
-                ),
-
-            N:
-                CONSTANTS.SCRYPT.N,
-
-            r:
-                CONSTANTS.SCRYPT.R,
-
-            p:
-                CONSTANTS.SCRYPT.P,
-
-            vmk: {
-
-                iv:
-                    newPasswordPackage
-                        .iv
-                        .toString(
-                            'base64'
-                        ),
-
-                authTag:
-                    newPasswordPackage
-                        .authTag
-                        .toString(
-                            'base64'
-                        ),
-
-                encrypted:
-                    newPasswordPackage
-                        .encryptedVMK
-                        .toString(
-                            'base64'
-                        )
-
-            }
-
-        };
-
-        /*
-            Save vault.json.
-        */
-        const temporaryPath =
-            path.join(
-                getVaultDirectory(),
-                'vault.tmp'
-            );
-
-        await fs.writeFile(
-
-            temporaryPath,
-
-            JSON.stringify(
-                config,
-                null,
-                2
-            ),
-
-            {
-
-                encoding:
-                    'utf8',
-
-                flag:
-                    'w'
-
-            }
-
+        config.password = buildPasswordConfigSection(
+            newPasswordSalt,
+            newPasswordPackage
         );
 
-        await fs.rename(
+        await writeVaultConfigAtomic(config);
 
-            temporaryPath,
-
-            getVaultConfigPath()
-
-        );
-
-        /*
-            Destroy session.
-
-            User must login again
-            using NEW password.
-        */
-
-        sessionManager.destroySession();
+        clearVaultSession();
 
         setPendingLoginSuccessMessage(
-            'Password changed successfully. Log in using your new password.'
+            keyInfo.twoFactor
+                ? 'Password changed successfully. Log in with your new password and USB keyfile.'
+                : 'Password changed successfully. Log in using your new password.'
         );
 
-        mainWindow.webContents.send(
-            'vault:session-locked'
-        );
+        if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send(
+                'vault:session-locked',
+                { reason: 'password-changed' }
+            );
+        }
 
         return {
 
@@ -12432,34 +12581,20 @@ async function changeMasterPassword(
 
     finally {
 
-        if (
-            currentPasswordUnlockKey
-        ) {
-
-            currentPasswordUnlockKey.fill(
-                0
-            );
-
+        if (currentPasswordUnlockKey) {
+            currentPasswordUnlockKey.fill(0);
         }
 
-        if (
-            newPasswordUnlockKey
-        ) {
-
-            newPasswordUnlockKey.fill(
-                0
-            );
-
+        if (newPasswordUnlockKey) {
+            newPasswordUnlockKey.fill(0);
         }
 
-        if (
-            vaultMasterKey
-        ) {
+        if (activeKeySecret) {
+            activeKeySecret.fill(0);
+        }
 
-            vaultMasterKey.fill(
-                0
-            );
-
+        if (vaultMasterKey) {
+            vaultMasterKey.fill(0);
         }
 
     }
@@ -12472,7 +12607,7 @@ VERIFY MASTER PASSWORD
 
 ipcMain.handle(
     'vault:verify-password',
-    async (event, password) => {
+    async (event, password, keyFilePath = null) => {
 
         if (!sessionManager.isUnlocked()) {
             return {
@@ -12491,56 +12626,35 @@ ipcMain.handle(
             };
         }
 
+        let passwordUnlockKey = null;
+        let vaultMasterKey = null;
+
         try {
 
-            const configData =
-                await fs.readFile(
-                    getVaultConfigPath(),
-                    'utf8'
-                );
+            const config = await readVaultConfig();
 
-            const config =
-                JSON.parse(
-                    configData
-                );
-
-            const passwordSalt =
-                Buffer.from(
-                    config.password.salt,
-                    'base64'
-                );
-
-            const passwordUnlockKey =
-                vaultCrypto.derivePasswordKey(
+            let keyInfo;
+            try {
+                keyInfo = await resolvePasswordUnlockKey(
+                    config,
                     password,
-                    passwordSalt
+                    keyFilePath
                 );
+            } catch (authError) {
+                return {
+                    success: false,
+                    code: authError.code,
+                    message: authError.message || 'Connect your USB key drive to verify your identity.'
+                };
+            }
 
-            const passwordPackage = {
+            passwordUnlockKey = keyInfo.unlockKey;
 
-                iv:
-                    Buffer.from(
-                        config.password.vmk.iv,
-                        'base64'
-                    ),
-
-                authTag:
-                    Buffer.from(
-                        config.password.vmk.authTag,
-                        'base64'
-                    ),
-
-                encryptedVMK:
-                    Buffer.from(
-                        config.password.vmk.encrypted,
-                        'base64'
-                    )
-
-            };
+            const passwordPackage = extractPasswordVmkPackage(config);
 
             try {
 
-                vaultCrypto.decryptVaultMasterKey(
+                vaultMasterKey = vaultCrypto.decryptVaultMasterKey(
                     passwordPackage,
                     passwordUnlockKey
                 );
@@ -12553,7 +12667,9 @@ ipcMain.handle(
 
                 return {
                     success: false,
-                    message: 'Incorrect password.'
+                    message: keyInfo.twoFactor
+                        ? 'Incorrect password or USB keyfile.'
+                        : 'Incorrect password.'
                 };
 
             }
@@ -12566,6 +12682,16 @@ ipcMain.handle(
                 message: 'Failed to verify password.'
             };
 
+        } finally {
+
+            if (passwordUnlockKey) {
+                passwordUnlockKey.fill(0);
+            }
+
+            if (vaultMasterKey) {
+                vaultMasterKey.fill(0);
+            }
+
         }
 
     }
@@ -12577,7 +12703,7 @@ DELETE VAULT
 
 ipcMain.handle(
     'vault:delete-vault',
-    async (event, password) => {
+    async (event, password, keyFilePath = null) => {
 
         if (!sessionManager.isUnlocked()) {
             return {
@@ -12598,64 +12724,36 @@ ipcMain.handle(
         }
 
 
-        /*
-            Verify the provided password
-            by deriving PUK and decrypting VMK.
-        */
+        let passwordUnlockKey = null;
+        let vaultMasterKey = null;
 
         try {
 
-            const configData =
-                await fs.readFile(
-                    getVaultConfigPath(),
-                    'utf8'
-                );
+            const config = await readVaultConfig();
 
-            const config =
-                JSON.parse(
-                    configData
-                );
-
-
-            const passwordSalt =
-                Buffer.from(
-                    config.password.salt,
-                    'base64'
-                );
-
-            const passwordUnlockKey =
-                vaultCrypto.derivePasswordKey(
+            let keyInfo;
+            try {
+                keyInfo = await resolvePasswordUnlockKey(
+                    config,
                     password,
-                    passwordSalt
+                    keyFilePath
                 );
+            } catch (authError) {
+                return {
+                    success: false,
+                    code: authError.code,
+                    message: authError.message || 'Connect your USB key drive to delete the vault.'
+                };
+            }
 
+            passwordUnlockKey = keyInfo.unlockKey;
 
-            const passwordPackage = {
-
-                iv:
-                    Buffer.from(
-                        config.password.vmk.iv,
-                        'base64'
-                    ),
-
-                authTag:
-                    Buffer.from(
-                        config.password.vmk.authTag,
-                        'base64'
-                    ),
-
-                encryptedVMK:
-                    Buffer.from(
-                        config.password.vmk.encrypted,
-                        'base64'
-                    )
-
-            };
+            const passwordPackage = extractPasswordVmkPackage(config);
 
 
             try {
 
-                vaultCrypto.decryptVaultMasterKey(
+                vaultMasterKey = vaultCrypto.decryptVaultMasterKey(
                     passwordPackage,
                     passwordUnlockKey
                 );
@@ -12664,8 +12762,9 @@ ipcMain.handle(
 
                 return {
                     success: false,
-                    message:
-                        'Incorrect password.'
+                    message: keyInfo.twoFactor
+                        ? 'Incorrect password or USB keyfile.'
+                        : 'Incorrect password.'
                 };
 
             }
@@ -12676,7 +12775,7 @@ ipcMain.handle(
                 Destroy the in-memory session first.
             */
 
-            sessionManager.destroySession();
+            clearVaultSession();
 
 
             /*
@@ -12770,6 +12869,16 @@ ipcMain.handle(
                 message:
                     'An unexpected error occurred while deleting the vault.'
             };
+
+        } finally {
+
+            if (passwordUnlockKey) {
+                passwordUnlockKey.fill(0);
+            }
+
+            if (vaultMasterKey) {
+                vaultMasterKey.fill(0);
+            }
 
         }
 
@@ -13578,7 +13687,7 @@ LOCK VAULT
 
 function lockVault() {
 
-    sessionManager.destroySession();
+    clearVaultSession();
 
     return {
         success: true
@@ -14020,8 +14129,10 @@ ipcMain.handle(
                 new Set([
                     'autoLockMinutes',
                     'lockOnSleep',
+                    'autoLockOnUsbRemove',
                     'theme',
-                    'launchAtStartup'
+                    'launchAtStartup',
+                    'lastSeenVersion'
                 ]);
 
 
@@ -14077,6 +14188,8 @@ ipcMain.handle(
                     savedSettings.theme;
 
             }
+
+            await syncUsbUnplugWatcher(savedSettings);
 
 
             return {
@@ -17594,18 +17707,11 @@ async function resetPasswordUsingRecoveryKey(
 
         }
 
-        /*
-            Generate NEW password salt.
-        */
+        const hadTwoFactor =
+            usbKeyManager.isTwoFactorConfigEnabled(vaultConfig);
 
         const newPasswordSalt =
-            crypto.randomBytes(
-                CONSTANTS.SCRYPT.SALT_LENGTH
-            );
-
-        /*
-            Derive NEW password key.
-        */
+            vaultCrypto.generateSalt();
 
         newPasswordUnlockKey =
             vaultCrypto.derivePasswordKey(
@@ -17613,80 +17719,39 @@ async function resetPasswordUsingRecoveryKey(
                 newPasswordSalt
             );
 
-        /*
-            Encrypt SAME VMK using NEW password.
-        */
-
         const newPasswordPackage =
             vaultCrypto.encryptVaultMasterKey(
                 vaultMasterKey,
                 newPasswordUnlockKey
             );
 
-        /*
-        Replace password protection
-        with the NEW password.
-    */
+        vaultConfig.password =
+            buildPasswordConfigSection(
+                newPasswordSalt,
+                newPasswordPackage
+            );
 
-        vaultConfig.password = {
+        if (hadTwoFactor) {
+            delete vaultConfig.twoFactor;
+        }
 
-            algorithm: "scrypt",
+        await writeVaultConfigAtomic(vaultConfig);
 
-            salt:
-                newPasswordSalt.toString(
-                    "base64"
-                ),
+        const successMsg = hadTwoFactor
+            ? 'Password reset successfully. USB 2-Factor Mode has been disabled — log in with your new password.'
+            : 'Password reset successfully. Log in using your new password.';
 
-            N: CONSTANTS.SCRYPT.N,
-
-            r: CONSTANTS.SCRYPT.R,
-
-            p: CONSTANTS.SCRYPT.P,
-
-            vmk: {
-
-                iv:
-                    newPasswordPackage.iv.toString(
-                        "base64"
-                    ),
-
-                authTag:
-                    newPasswordPackage.authTag.toString(
-                        "base64"
-                    ),
-
-                encrypted:
-                    newPasswordPackage.encryptedVMK.toString(
-                        "base64"
-                    )
-
-            }
-
-        };
-
-        await fs.writeFile(
-
-            vaultConfigPath,
-
-            JSON.stringify(
-                vaultConfig,
-                null,
-                2
-            ),
-
-            "utf8"
-
-        );
-
-        setPendingLoginSuccessMessage(
-            'Password reset successfully. Log in using your new password.'
-        );
+        setPendingLoginSuccessMessage(successMsg);
 
         await resetLockoutState();
 
         return {
 
-            success: true
+            success: true,
+
+            twoFactorDisabled: hadTwoFactor,
+
+            message: successMsg
 
         };
 
@@ -17747,9 +17812,663 @@ ipcMain.handle(
     }
 );
 
+const RELEASES_PAGE_URL =
+    'https://github.com/vipmayank2-design/CrypticLocker/releases/latest';
+
+ipcMain.handle(
+    'app:open-releases-page',
+    async () => {
+        try {
+            await shell.openExternal(RELEASES_PAGE_URL);
+            return { success: true };
+        } catch (error) {
+            console.error('Unable to open releases page:', error);
+            return {
+                success: false,
+                message: 'Unable to open your browser. Visit GitHub Releases manually.'
+            };
+        }
+    }
+);
+
+ipcMain.handle(
+    'auth:get-auth-mode',
+    async () => {
+        try {
+            const pendingNotice = consumePendingLoginNotice();
+            if (!(await vaultExists())) {
+                return {
+                    success: true,
+                    vaultExists: false,
+                    twoFactorEnabled: false,
+                    pendingNotice
+                };
+            }
+
+            const config = await readVaultConfig();
+            const enabled = usbKeyManager.isTwoFactorConfigEnabled(config);
+
+            return {
+                success: true,
+                vaultExists: true,
+                twoFactorEnabled: enabled,
+                keyFileName: enabled ? (config.twoFactor.keyFileName || CONSTANTS.USB_KEYFILE.DEFAULT_FILENAME) : null,
+                hintLabel: enabled ? (config.twoFactor.hintLabel || 'USB Drive') : null,
+                createdAt: enabled ? (config.twoFactor.createdAt || null) : null,
+                pendingNotice
+            };
+        } catch (error) {
+            console.error('Unable to read auth mode:', error);
+            return {
+                success: false,
+                twoFactorEnabled: false,
+                message: 'Unable to read vault authentication mode.'
+            };
+        }
+    }
+);
+
+ipcMain.handle(
+    'usb:list-drives',
+    async () => {
+        if (!sessionManager.isUnlocked()) {
+            return {
+                success: false,
+                message: 'Vault is locked.'
+            };
+        }
+
+        try {
+            const drives = await usbKeyManager.listMountedDrives();
+            return {
+                success: true,
+                drives
+            };
+        } catch (error) {
+            console.error('Failed to list drives:', error);
+            return {
+                success: false,
+                drives: [],
+                message: 'Unable to scan connected drives.'
+            };
+        }
+    }
+);
+
+ipcMain.handle(
+    'usb:scan-keyfiles',
+    async () => {
+        try {
+            let expectedKeyId = null;
+            if (await vaultExists()) {
+                const config = await readVaultConfig();
+                if (usbKeyManager.isTwoFactorConfigEnabled(config)) {
+                    expectedKeyId = config.twoFactor.keyId;
+                }
+            }
+
+            const scan = await usbKeyManager.scanMountedDrivesForKeyfiles(expectedKeyId);
+            return {
+                success: true,
+                drives: scan.drives,
+                keyfiles: scan.keyfiles
+            };
+        } catch (error) {
+            console.error('USB keyfile scan failed:', error);
+            return {
+                success: false,
+                drives: [],
+                keyfiles: [],
+                message: 'Unable to scan USB drives for keyfiles.'
+            };
+        }
+    }
+);
+
+ipcMain.handle(
+    'usb:select-keyfile',
+    async () => {
+        try {
+            const openResult = await dialog.showOpenDialog(
+                mainWindow,
+                {
+                    title: 'Select CrypticLocker USB Keyfile',
+                    buttonLabel: 'Select Keyfile',
+                    properties: ['openFile'],
+                    filters: [
+                        {
+                            name: 'CrypticLocker USB Keyfile (*.clkey)',
+                            extensions: [CONSTANTS.USB_KEYFILE.EXTENSION]
+                        }
+                    ]
+                }
+            );
+
+            if (openResult.canceled || !openResult.filePaths || openResult.filePaths.length === 0) {
+                return {
+                    success: false,
+                    canceled: true
+                };
+            }
+
+            const selectedPath = openResult.filePaths[0];
+            let expectedKeyId = null;
+            if (await vaultExists()) {
+                const config = await readVaultConfig();
+                if (usbKeyManager.isTwoFactorConfigEnabled(config)) {
+                    expectedKeyId = config.twoFactor.keyId;
+                }
+            }
+
+            let info;
+            try {
+                info = await usbKeyManager.inspectKeyfile(selectedPath, expectedKeyId);
+            } catch (err) {
+                return {
+                    success: false,
+                    code: err.message || 'USB_KEY_INVALID',
+                    message: usbKeyManager.getFriendlyKeyfileError(err)
+                };
+            }
+
+            if (expectedKeyId && !info.matchesVault) {
+                return {
+                    success: false,
+                    code: 'USB_KEY_MISMATCH',
+                    message: 'This USB keyfile does not match this vault.'
+                };
+            }
+
+            return {
+                success: true,
+                keyfile: {
+                    path: info.path,
+                    fileName: info.fileName,
+                    matchesVault: info.matchesVault,
+                    driveLabel: buildUsbDriveHintLabel(path.dirname(info.path))
+                }
+            };
+        } catch (error) {
+            console.error('Failed to select USB keyfile:', error);
+            return {
+                success: false,
+                message: 'Unable to select USB keyfile.'
+            };
+        }
+    }
+);
+
+ipcMain.handle(
+    'usb:select-directory',
+    async () => {
+        if (!sessionManager.isUnlocked()) {
+            return {
+                success: false,
+                message: 'Vault is locked.'
+            };
+        }
+
+        try {
+            const openResult = await dialog.showOpenDialog(
+                mainWindow,
+                {
+                    title: 'Choose Folder for USB Keyfile',
+                    buttonLabel: 'Select Folder',
+                    properties: ['openDirectory', 'createDirectory']
+                }
+            );
+
+            if (openResult.canceled || !openResult.filePaths || openResult.filePaths.length === 0) {
+                return {
+                    success: false,
+                    canceled: true
+                };
+            }
+
+            const chosenDir = openResult.filePaths[0];
+            if (isPathInsideVaultDirectory(chosenDir)) {
+                return {
+                    success: false,
+                    message: 'Choose a location outside the CrypticLocker vault folder (preferably a USB pen drive).'
+                };
+            }
+
+            return {
+                success: true,
+                directory: chosenDir,
+                label: buildUsbDriveHintLabel(chosenDir)
+            };
+        } catch (error) {
+            console.error('Failed to select USB directory:', error);
+            return {
+                success: false,
+                message: 'Unable to select folder.'
+            };
+        }
+    }
+);
+
+ipcMain.handle(
+    'usb:get-two-factor-status',
+    async () => {
+        if (!sessionManager.isUnlocked()) {
+            return {
+                success: false,
+                message: 'Vault is locked.'
+            };
+        }
+
+        try {
+            const config = await readVaultConfig();
+            const settings = await readApplicationSettings();
+            const enabled = usbKeyManager.isTwoFactorConfigEnabled(config);
+
+            if (!enabled) {
+                return {
+                    success: true,
+                    enabled: false,
+                    autoLockOnUsbRemove: settings.autoLockOnUsbRemove === true
+                };
+            }
+
+            const activeUsb = sessionManager.getActiveUsbKey();
+            let connected = false;
+            let connectedPath = null;
+            let matchesVault = false;
+
+            if (activeUsb && activeUsb.path) {
+                try {
+                    const info = await usbKeyManager.inspectKeyfile(
+                        activeUsb.path,
+                        config.twoFactor.keyId
+                    );
+                    if (info.valid && info.matchesVault) {
+                        connected = true;
+                        connectedPath = info.path;
+                        matchesVault = true;
+                    }
+                } catch {
+                    connected = false;
+                }
+            }
+
+            if (!connected) {
+                try {
+                    const scan = await usbKeyManager.scanMountedDrivesForKeyfiles(
+                        config.twoFactor.keyId
+                    );
+                    const match = scan.keyfiles.find(k => k.matchesVault);
+                    if (match) {
+                        connected = true;
+                        connectedPath = match.path;
+                        matchesVault = true;
+                        sessionManager.setActiveUsbKey(match.path, config.twoFactor.keyId);
+                        await syncUsbUnplugWatcher(settings);
+                    }
+                } catch { }
+            }
+
+            return {
+                success: true,
+                enabled: true,
+                keyFileName: config.twoFactor.keyFileName || CONSTANTS.USB_KEYFILE.DEFAULT_FILENAME,
+                hintLabel: config.twoFactor.hintLabel || 'USB Drive',
+                createdAt: config.twoFactor.createdAt || null,
+                connected,
+                connectedPath,
+                matchesVault,
+                autoLockOnUsbRemove: settings.autoLockOnUsbRemove === true
+            };
+        } catch (error) {
+            console.error('Failed to get USB 2FA status:', error);
+            return {
+                success: false,
+                message: 'Unable to load USB 2-Factor status.'
+            };
+        }
+    }
+);
+
+ipcMain.handle(
+    'usb:enable-2fa',
+    async (event, password, targetDir) => {
+        if (!sessionManager.isUnlocked()) {
+            return {
+                success: false,
+                message: 'Vault is locked.'
+            };
+        }
+
+        if (typeof password !== 'string' || password.length === 0) {
+            return {
+                success: false,
+                message: 'Enter your current master password.'
+            };
+        }
+
+        if (typeof targetDir !== 'string' || targetDir.trim().length === 0) {
+            return {
+                success: false,
+                message: 'Select a USB drive or folder to save your keyfile.'
+            };
+        }
+
+        const cleanDir = targetDir.trim();
+        if (isPathInsideVaultDirectory(cleanDir)) {
+            return {
+                success: false,
+                message: 'For security, choose a location outside the CrypticLocker vault folder (preferably a USB pen drive).'
+            };
+        }
+
+        let currentUnlockKey = null;
+        let vaultMasterKey = null;
+        let newUnlockKey = null;
+        let generated = null;
+        let wroteKeyfilePath = null;
+
+        try {
+            const config = await readVaultConfig();
+
+            if (usbKeyManager.isTwoFactorConfigEnabled(config)) {
+                return {
+                    success: false,
+                    message: 'USB 2-Factor Mode is already enabled.'
+                };
+            }
+
+            const salt = Buffer.from(config.password.salt, 'base64');
+            currentUnlockKey = vaultCrypto.derivePasswordKey(password, salt);
+
+            try {
+                vaultMasterKey = vaultCrypto.decryptVaultMasterKey(
+                    extractPasswordVmkPackage(config),
+                    currentUnlockKey
+                );
+            } catch {
+                return {
+                    success: false,
+                    message: 'Incorrect master password.'
+                };
+            }
+
+            generated = vaultCrypto.generateUsbKeyfile();
+            const targetFilePath = path.join(
+                cleanDir,
+                CONSTANTS.USB_KEYFILE.DEFAULT_FILENAME
+            );
+
+            try {
+                wroteKeyfilePath = await usbKeyManager.writeAndVerifyKeyfile(
+                    targetFilePath,
+                    generated.fileBuffer
+                );
+            } catch (writeErr) {
+                console.error('Failed to write USB keyfile:', writeErr);
+                return {
+                    success: false,
+                    message: 'Unable to write CrypticLocker.clkey to the selected drive. Check that it is writable and connected.'
+                };
+            }
+
+            const newSalt = vaultCrypto.generateSalt();
+            newUnlockKey = vaultCrypto.deriveTwoFactorPasswordKey(
+                password,
+                generated.secret,
+                newSalt
+            );
+            const newVmkPackage = vaultCrypto.encryptVaultMasterKey(
+                vaultMasterKey,
+                newUnlockKey
+            );
+
+            config.password = buildPasswordConfigSection(newSalt, newVmkPackage);
+            config.twoFactor = {
+                enabled: true,
+                type: CONSTANTS.USB_KEYFILE.TYPE,
+                version: CONSTANTS.USB_KEYFILE.VERSION,
+                keyId: generated.keyId,
+                keyFileName: CONSTANTS.USB_KEYFILE.DEFAULT_FILENAME,
+                hintLabel: buildUsbDriveHintLabel(cleanDir),
+                createdAt: new Date().toISOString()
+            };
+
+            try {
+                await writeVaultConfigAtomic(config);
+            } catch (configErr) {
+                if (wroteKeyfilePath) {
+                    try { await fs.unlink(wroteKeyfilePath); } catch { }
+                }
+                throw configErr;
+            }
+
+            sessionManager.setActiveUsbKey(wroteKeyfilePath, generated.keyId);
+            await syncUsbUnplugWatcher();
+
+            return {
+                success: true,
+                keyFilePath: wroteKeyfilePath,
+                keyFileName: CONSTANTS.USB_KEYFILE.DEFAULT_FILENAME,
+                hintLabel: config.twoFactor.hintLabel,
+                createdAt: config.twoFactor.createdAt
+            };
+        } catch (error) {
+            console.error('Enable USB 2FA failed:', error);
+            return {
+                success: false,
+                message: 'Unable to enable USB 2-Factor Mode.'
+            };
+        } finally {
+            if (currentUnlockKey) currentUnlockKey.fill(0);
+            if (newUnlockKey) newUnlockKey.fill(0);
+            if (vaultMasterKey) vaultMasterKey.fill(0);
+            if (generated) {
+                if (generated.secret) generated.secret.fill(0);
+                if (generated.fileBuffer) generated.fileBuffer.fill(0);
+            }
+        }
+    }
+);
+
+ipcMain.handle(
+    'usb:disable-2fa',
+    async (event, password, keyFilePath = null) => {
+        if (!sessionManager.isUnlocked()) {
+            return {
+                success: false,
+                message: 'Vault is locked.'
+            };
+        }
+
+        if (typeof password !== 'string' || password.length === 0) {
+            return {
+                success: false,
+                message: 'Enter your current master password.'
+            };
+        }
+
+        let currentUnlockKey = null;
+        let vaultMasterKey = null;
+        let newUnlockKey = null;
+
+        try {
+            const config = await readVaultConfig();
+
+            if (!usbKeyManager.isTwoFactorConfigEnabled(config)) {
+                return {
+                    success: false,
+                    message: 'USB 2-Factor Mode is not enabled.'
+                };
+            }
+
+            let keyInfo;
+            try {
+                keyInfo = await resolvePasswordUnlockKey(
+                    config,
+                    password,
+                    keyFilePath
+                );
+            } catch (authError) {
+                return {
+                    success: false,
+                    code: authError.code,
+                    message: authError.message || 'Connect your USB key drive to disable 2-Factor Mode.'
+                };
+            }
+
+            currentUnlockKey = keyInfo.unlockKey;
+
+            try {
+                vaultMasterKey = vaultCrypto.decryptVaultMasterKey(
+                    extractPasswordVmkPackage(config),
+                    currentUnlockKey
+                );
+            } catch {
+                return {
+                    success: false,
+                    message: 'Incorrect master password or USB keyfile.'
+                };
+            }
+
+            const newSalt = vaultCrypto.generateSalt();
+            newUnlockKey = vaultCrypto.derivePasswordKey(password, newSalt);
+            const newVmkPackage = vaultCrypto.encryptVaultMasterKey(
+                vaultMasterKey,
+                newUnlockKey
+            );
+
+            config.password = buildPasswordConfigSection(newSalt, newVmkPackage);
+            delete config.twoFactor;
+
+            await writeVaultConfigAtomic(config);
+
+            stopUsbUnplugWatcher();
+            sessionManager.clearActiveUsbKey();
+
+            return {
+                success: true
+            };
+        } catch (error) {
+            console.error('Disable USB 2FA failed:', error);
+            return {
+                success: false,
+                message: 'Unable to disable USB 2-Factor Mode.'
+            };
+        } finally {
+            if (currentUnlockKey) currentUnlockKey.fill(0);
+            if (newUnlockKey) newUnlockKey.fill(0);
+            if (vaultMasterKey) vaultMasterKey.fill(0);
+        }
+    }
+);
+
+ipcMain.handle(
+    'usb:backup-keyfile',
+    async (event, sourceKeyFilePath = null) => {
+        if (!sessionManager.isUnlocked()) {
+            return {
+                success: false,
+                message: 'Vault is locked.'
+            };
+        }
+
+        try {
+            const config = await readVaultConfig();
+            if (!usbKeyManager.isTwoFactorConfigEnabled(config)) {
+                return {
+                    success: false,
+                    message: 'USB 2-Factor Mode is not enabled.'
+                };
+            }
+
+            const activeUsb = sessionManager.getActiveUsbKey();
+            let effectiveSource =
+                (typeof sourceKeyFilePath === 'string' && sourceKeyFilePath.trim().length > 0)
+                    ? sourceKeyFilePath.trim()
+                    : (activeUsb ? activeUsb.path : null);
+
+            if (!effectiveSource) {
+                const scan = await usbKeyManager.scanMountedDrivesForKeyfiles(config.twoFactor.keyId);
+                const match = scan.keyfiles.find(k => k.matchesVault);
+                effectiveSource = match ? match.path : null;
+            }
+
+            if (!effectiveSource) {
+                return {
+                    success: false,
+                    code: 'USB_KEY_REQUIRED',
+                    message: 'Connect your USB key drive before creating a backup copy.'
+                };
+            }
+
+            let info;
+            try {
+                info = await usbKeyManager.inspectKeyfile(effectiveSource, config.twoFactor.keyId);
+            } catch (err) {
+                return {
+                    success: false,
+                    message: usbKeyManager.getFriendlyKeyfileError(err)
+                };
+            }
+
+            if (!info.matchesVault) {
+                return {
+                    success: false,
+                    message: 'Connected keyfile does not match this vault.'
+                };
+            }
+
+            const saveResult = await dialog.showSaveDialog(
+                mainWindow,
+                {
+                    title: 'Save Backup Copy of USB Keyfile',
+                    buttonLabel: 'Save Backup Keyfile',
+                    defaultPath: 'CrypticLocker-Backup.clkey',
+                    filters: [
+                        {
+                            name: 'CrypticLocker USB Keyfile (*.clkey)',
+                            extensions: [CONSTANTS.USB_KEYFILE.EXTENSION]
+                        }
+                    ]
+                }
+            );
+
+            if (saveResult.canceled || !saveResult.filePath) {
+                return {
+                    success: false,
+                    canceled: true
+                };
+            }
+
+            if (isPathInsideVaultDirectory(saveResult.filePath)) {
+                return {
+                    success: false,
+                    message: 'Please save the backup keyfile outside the CrypticLocker vault folder.'
+                };
+            }
+
+            const savedPath = await usbKeyManager.backupKeyfile(
+                effectiveSource,
+                saveResult.filePath
+            );
+
+            return {
+                success: true,
+                backupPath: savedPath
+            };
+        } catch (error) {
+            console.error('Backup USB keyfile failed:', error);
+            return {
+                success: false,
+                message: usbKeyManager.getFriendlyKeyfileError(error)
+            };
+        }
+    }
+);
+
 ipcMain.handle(
     'vault:unlock',
-    async (event, password) => {
+    async (event, password, keyFilePath = null) => {
 
         try {
 
@@ -17764,22 +18483,35 @@ ipcMain.handle(
                 };
             }
 
-            const unlocked =
-                await unlockVault(password);
+            const unlockResult =
+                await unlockVault(password, keyFilePath);
 
-            if (!unlocked) {
-                const failResult = await recordFailedAttempt();
-                let message = 'Incorrect master password.';
-                if (failResult.isLocked) {
-                    message = `Too many failed attempts. Please wait ${failResult.remainingSeconds}s before trying again.`;
+            if (!unlockResult || unlockResult.success !== true) {
+                const code = unlockResult?.code || 'INVALID_CREDENTIALS';
+
+                if (code === 'INVALID_CREDENTIALS') {
+                    const failResult = await recordFailedAttempt();
+                    let message = unlockResult?.message || 'Incorrect master password.';
+                    if (failResult.isLocked) {
+                        message = `Too many failed attempts. Please wait ${failResult.remainingSeconds}s before trying again.`;
+                    }
+
+                    return {
+                        success: false,
+                        code,
+                        locked: failResult.isLocked,
+                        remainingSeconds: failResult.remainingSeconds,
+                        attemptsCount: failResult.attempts,
+                        message
+                    };
                 }
 
                 return {
                     success: false,
-                    locked: failResult.isLocked,
-                    remainingSeconds: failResult.remainingSeconds,
-                    attemptsCount: failResult.attempts,
-                    message
+                    code,
+                    locked: false,
+                    remainingSeconds: 0,
+                    message: unlockResult?.message || 'Unable to unlock the vault.'
                 };
             }
 
@@ -17957,7 +18689,8 @@ ipcMain.handle(
     async (
         event,
         currentPassword,
-        newPassword
+        newPassword,
+        keyFilePath = null
     ) => {
 
         if (!sessionManager.isUnlocked()) {
@@ -17977,7 +18710,8 @@ ipcMain.handle(
 
             return await changeMasterPassword(
                 currentPassword,
-                newPassword
+                newPassword,
+                keyFilePath
             );
 
         } catch (error) {

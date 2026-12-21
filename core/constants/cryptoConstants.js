@@ -83,6 +83,38 @@ const CRYPTO_CONSTANTS = Object.freeze({
     }),
 
     // ========================================================
+    // USB Keyfile (2-Factor Unlock)
+    // ========================================================
+
+    USB_KEYFILE: Object.freeze({
+
+        MAGIC: 'CLKEY1',
+
+        VERSION: 1,
+
+        RESERVED_BYTE: 0,
+
+        KEY_ID_LENGTH: 16,
+
+        SECRET_LENGTH: 64,
+
+        CHECKSUM_LENGTH: 32,
+
+        HEADER_LENGTH: 8,        // 6 (magic) + 1 (version) + 1 (reserved)
+
+        FILE_LENGTH: 120,        // 8 + 16 + 64 + 32
+
+        DOMAIN_TAG: 'CL2FA-USB-V1',
+
+        TYPE: 'usb-keyfile',
+
+        EXTENSION: 'clkey',
+
+        DEFAULT_FILENAME: 'CrypticLocker.clkey'
+
+    }),
+
+    // ========================================================
     // Metadata
     // ========================================================
 

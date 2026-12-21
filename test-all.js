@@ -408,6 +408,199 @@ async function main() {
     });
 
     // -------------------------------------------------------------
+    // MODULE 12: USB 2-FACTOR UNLOCK & AUTO-LOCK ON UNPLUG
+    // -------------------------------------------------------------
+    console.log('\n▶ [12/12] Testing USB 2-Factor Unlock & Auto-Lock on Unplug...');
+    await runAsyncSuite('USB keyfile format, 2FA wrap/unwrap isolation, recovery disable & UI contracts', async () => {
+        const os = require('os');
+        const CONSTANTS = require(path.join(projectRoot, 'core/constants/cryptoConstants'));
+        const vaultCrypto = require(path.join(projectRoot, 'core/crypto/vaultCrypto'));
+        const sessionManager = require(path.join(projectRoot, 'core/session/sessionManager'));
+        const usbKeyManager = require(path.join(projectRoot, 'core/usb/usbKeyManager'));
+
+        const spec = CONSTANTS.USB_KEYFILE;
+        assert.strictEqual(spec.MAGIC, 'CLKEY1', 'USB keyfile magic must be CLKEY1');
+        assert.strictEqual(spec.FILE_LENGTH, 120, 'USB keyfile length must be 120 bytes');
+        assert.strictEqual(spec.DEFAULT_FILENAME, 'CrypticLocker.clkey');
+
+        // 1. Keyfile generation, parsing & corruption rejection
+        const generatedA = vaultCrypto.generateUsbKeyfile();
+        const generatedB = vaultCrypto.generateUsbKeyfile();
+        assert.strictEqual(generatedA.fileBuffer.length, 120, 'Generated keyfile buffer must be 120 bytes');
+        assert.strictEqual(generatedA.secret.length, 64, 'Generated keyfile secret must be 64 bytes');
+        assert.strictEqual(vaultCrypto.keyIdsMatch(generatedA.keyId, generatedB.keyId), false, 'Distinct keyfiles must have distinct keyIds');
+
+        const parsedA = vaultCrypto.parseUsbKeyfile(generatedA.fileBuffer);
+        assert.strictEqual(parsedA.version, 1, 'Parsed version must be 1');
+        assert.ok(vaultCrypto.keyIdsMatch(parsedA.keyId, generatedA.keyId), 'Parsed keyId must match');
+        assert.ok(parsedA.secret.equals(generatedA.secret), 'Parsed secret must match');
+
+        // Corrupted checksum must throw
+        const corrupted = Buffer.from(generatedA.fileBuffer);
+        corrupted[30] ^= 0xff;
+        assert.throws(() => vaultCrypto.parseUsbKeyfile(corrupted), /CORRUPTED_KEYFILE/);
+
+        // Wrong magic must throw
+        const wrongMagic = Buffer.from(generatedA.fileBuffer);
+        wrongMagic.write('BADKEY', 0, 'ascii');
+        assert.throws(() => vaultCrypto.parseUsbKeyfile(wrongMagic), /INVALID_KEYFILE_MAGIC/);
+
+        // Truncated file must throw
+        assert.throws(() => vaultCrypto.parseUsbKeyfile(generatedA.fileBuffer.subarray(0, 64)), /INVALID_KEYFILE_SIZE/);
+
+        // 2. Cryptographic 2FA enforcement (Master Password + USB Keyfile BOTH required)
+        const vmk = vaultCrypto.generateVaultMasterKey();
+        const salt = vaultCrypto.generateSalt();
+        const password = 'UltraSecurePassword#42';
+        const twoFactorKey = vaultCrypto.deriveTwoFactorPasswordKey(password, generatedA.secret, salt);
+        const wrappedVmk = vaultCrypto.encryptVaultMasterKey(vmk, twoFactorKey);
+
+        // Password-only MUST fail
+        const passwordOnlyKey = vaultCrypto.derivePasswordKey(password, salt);
+        assert.throws(() => vaultCrypto.decryptVaultMasterKey(wrappedVmk, passwordOnlyKey));
+
+        // Wrong password + right keyfile MUST fail
+        const wrongPwdKey = vaultCrypto.deriveTwoFactorPasswordKey('WrongPassword#99', generatedA.secret, salt);
+        assert.throws(() => vaultCrypto.decryptVaultMasterKey(wrappedVmk, wrongPwdKey));
+
+        // Right password + wrong keyfile MUST fail
+        const wrongUsbKey = vaultCrypto.deriveTwoFactorPasswordKey(password, generatedB.secret, salt);
+        assert.throws(() => vaultCrypto.decryptVaultMasterKey(wrappedVmk, wrongUsbKey));
+
+        // Right password + right keyfile MUST succeed
+        const unwrappedVmk = vaultCrypto.decryptVaultMasterKey(wrappedVmk, twoFactorKey);
+        assert.ok(unwrappedVmk.equals(vmk), 'Unwrapped VMK must match original');
+
+        // 3. Recovery key wrap remains independent of 2FA (recovery can re-wrap to password-only)
+        const recoveryKey = vaultCrypto.generateRecoveryKey();
+        const recoverySalt = vaultCrypto.generateSalt();
+        const recoveryUnlockKey = vaultCrypto.deriveRecoveryKey(recoveryKey, recoverySalt);
+        const wrappedRecoveryVmk = vaultCrypto.encryptVaultMasterKey(vmk, recoveryUnlockKey);
+        const recoveredVmk = vaultCrypto.decryptVaultMasterKey(wrappedRecoveryVmk, recoveryUnlockKey);
+        assert.ok(recoveredVmk.equals(vmk), 'Recovery key must unwrap VMK independently of USB 2FA');
+
+        // 4. Write, verify, inspect, backup & tamper check via usbKeyManager
+        const tempDir = path.join(os.tmpdir(), `cl_test_usb2fa_${Date.now()}`);
+        await fsp.mkdir(tempDir, { recursive: true });
+        try {
+            const keyPath = path.join(tempDir, spec.DEFAULT_FILENAME);
+            const backupPath = path.join(tempDir, 'CrypticLocker-Backup.clkey');
+
+            await usbKeyManager.writeAndVerifyKeyfile(keyPath, generatedA.fileBuffer);
+            const infoMatch = await usbKeyManager.inspectKeyfile(keyPath, generatedA.keyId);
+            assert.strictEqual(infoMatch.valid, true);
+            assert.strictEqual(infoMatch.matchesVault, true);
+            assert.strictEqual(Object.prototype.hasOwnProperty.call(infoMatch, 'secret'), false, 'inspectKeyfile must never leak secret');
+
+            const infoMismatch = await usbKeyManager.inspectKeyfile(keyPath, generatedB.keyId);
+            assert.strictEqual(infoMismatch.matchesVault, false);
+
+            await usbKeyManager.backupKeyfile(keyPath, backupPath);
+            const backupInfo = await usbKeyManager.inspectKeyfile(backupPath, generatedA.keyId);
+            assert.strictEqual(backupInfo.matchesVault, true);
+
+            assert.throws(
+                () => assert.strictEqual(usbKeyManager.isTwoFactorConfigEnabled({ twoFactor: { enabled: false } }), true)
+            );
+            assert.strictEqual(
+                usbKeyManager.isTwoFactorConfigEnabled({
+                    twoFactor: { enabled: true, type: 'usb-keyfile', keyId: generatedA.keyId }
+                }),
+                true
+            );
+            assert.strictEqual(usbKeyManager.isTwoFactorConfigEnabled({}), false);
+
+            // Cross-platform boot/EFI partition filter (Windows / macOS / Linux)
+            const mb = 1024 * 1024;
+            assert.strictEqual(usbKeyManager.isSystemBootVolume('VTOYEFI', 32 * mb, 'win32'), true);
+            assert.strictEqual(usbKeyManager.isSystemBootVolume('VTOYEFI', 32 * mb, 'darwin'), true);
+            assert.strictEqual(usbKeyManager.isSystemBootVolume('VTOYEFI', 32 * mb, 'linux'), true);
+            assert.strictEqual(usbKeyManager.isSystemBootVolume('EFI', 200 * mb, 'linux'), true);
+            assert.strictEqual(usbKeyManager.isSystemBootVolume('boot', 256 * mb, 'linux'), true);
+            assert.strictEqual(usbKeyManager.isSystemBootVolume('RECOVERY', 300 * mb, 'win32'), true);
+            assert.strictEqual(usbKeyManager.isSystemBootVolume('Preboot', 100 * mb, 'darwin'), true);
+            assert.strictEqual(usbKeyManager.isSystemBootVolume('Macintosh HD', 250 * 1024 * mb, 'darwin'), true);
+            assert.strictEqual(usbKeyManager.isSystemBootVolume('Macintosh HD - Data', 250 * 1024 * mb, 'darwin'), true);
+            assert.strictEqual(usbKeyManager.isSystemBootVolume('com.apple.TimeMachine.localsnapshots', 1024 * mb, 'darwin'), true);
+            // Size safety guard: large data drives with matching names must NOT be hidden
+            assert.strictEqual(usbKeyManager.isSystemBootVolume('EFI', 16 * 1024 * mb, 'linux'), false);
+            assert.strictEqual(usbKeyManager.isSystemBootVolume('SYSTEM', 32 * 1024 * mb, 'win32'), false);
+            assert.strictEqual(usbKeyManager.isSystemBootVolume('RECOVERY', 10 * 1024 * mb, 'darwin'), false);
+            assert.strictEqual(usbKeyManager.isSystemBootVolume('MYNK', 30 * 1024 * mb, 'win32'), false);
+            assert.strictEqual(usbKeyManager.isSystemBootVolume('MYNK', 30 * 1024 * mb, 'darwin'), false);
+            assert.strictEqual(usbKeyManager.isSystemBootVolume('MYNK', 30 * 1024 * mb, 'linux'), false);
+
+            // Backup to identical path must reject
+            await assert.rejects(() => usbKeyManager.backupKeyfile(keyPath, keyPath), /BACKUP_SAME_PATH/);
+
+            // Verify sessionManager tracks & clears active USB key cleanly
+            sessionManager.createSession();
+            sessionManager.setVaultMasterKey(vmk);
+            sessionManager.setActiveUsbKey(keyPath, generatedA.keyId);
+            assert.strictEqual(sessionManager.getActiveUsbKey().path, keyPath);
+            assert.strictEqual(sessionManager.getActiveUsbKey().keyId, generatedA.keyId);
+            sessionManager.clearActiveUsbKey();
+            assert.strictEqual(sessionManager.getActiveUsbKey(), null);
+            sessionManager.destroySession();
+        } finally {
+            parsedA.secret.fill(0);
+            generatedA.secret.fill(0);
+            generatedA.fileBuffer.fill(0);
+            generatedB.secret.fill(0);
+            generatedB.fileBuffer.fill(0);
+            vmk.fill(0);
+            twoFactorKey.fill(0);
+            passwordOnlyKey.fill(0);
+            wrongPwdKey.fill(0);
+            wrongUsbKey.fill(0);
+            unwrappedVmk.fill(0);
+            recoveryUnlockKey.fill(0);
+            recoveredVmk.fill(0);
+            try { await fsp.rm(tempDir, { recursive: true, force: true }); } catch {}
+        }
+
+        // 5. Verify Preload, Main IPC, Settings & UI Contracts
+        const usbApis = [
+            'getAuthMode', 'listUsbDrives', 'scanUsbKeyfiles', 'selectUsbKeyfile',
+            'selectUsbDirectory', 'getTwoFactorStatus', 'enableUsbTwoFactor',
+            'disableUsbTwoFactor', 'backupUsbKeyfile'
+        ];
+        for (const api of usbApis) {
+            assert.ok(preloadJs.includes(`${api}:`), `preload must expose ${api}`);
+        }
+
+        const usbHandlers = [
+            "'auth:get-auth-mode'", "'usb:list-drives'", "'usb:scan-keyfiles'",
+            "'usb:select-keyfile'", "'usb:select-directory'", "'usb:get-two-factor-status'",
+            "'usb:enable-2fa'", "'usb:disable-2fa'", "'usb:backup-keyfile'"
+        ];
+        for (const handler of usbHandlers) {
+            assert.ok(mainJs.includes(handler), `main.js must handle ${handler}`);
+        }
+
+        assert.ok(mainJs.includes('autoLockOnUsbRemove'), 'main.js must support autoLockOnUsbRemove setting');
+        assert.ok(mainJs.includes("reason: 'usb-unplugged'"), 'main.js must emit usb-unplugged lock reason');
+        assert.ok(indexHtml.includes('id="usb2faUnlockPanel"'), 'index.html must include usb2faUnlockPanel');
+        assert.ok(indexHtml.includes('id="forgot2faNotice"'), 'index.html must include forgot2faNotice');
+        assert.ok(dashboardHtml.includes('id="autoLockOnUsbRemoveToggle"'), 'dashboard.html must include autoLockOnUsbRemoveToggle');
+        assert.ok(dashboardHtml.includes('id="usb2faEnableOverlay"'), 'dashboard.html must include usb2faEnableOverlay');
+        assert.ok(dashboardHtml.includes('id="usb2faDisableOverlay"'), 'dashboard.html must include usb2faDisableOverlay');
+        assert.ok(dashboardJs.includes('loadTwoFactorStatus'), 'dashboard.js must define loadTwoFactorStatus');
+        assert.ok(appJs.includes('scanForUnlockUsbKeyfile'), 'app.js must define scanForUnlockUsbKeyfile');
+
+        // Offline What's New & manual releases link contracts
+        assert.ok(preloadJs.includes('openReleasesPage:'), 'preload must expose openReleasesPage');
+        assert.ok(mainJs.includes("'app:open-releases-page'"), 'main.js must handle app:open-releases-page');
+        assert.ok(mainJs.includes('lastSeenVersion'), 'main.js must persist lastSeenVersion');
+        assert.ok(dashboardHtml.includes('id="whatsNewOverlay"'), 'dashboard.html must include whatsNewOverlay');
+        assert.ok(dashboardHtml.includes('id="aboutWhatsNewButton"'), 'dashboard.html must include aboutWhatsNewButton');
+        assert.ok(dashboardHtml.includes('id="settingsWhatsNewButton"'), 'dashboard.html must include settingsWhatsNewButton');
+        assert.ok(dashboardJs.includes('openWhatsNewModal'), 'dashboard.js must define openWhatsNewModal');
+        assert.ok(dashboardJs.includes('WHATS_NEW_RELEASES'), 'dashboard.js must define WHATS_NEW_RELEASES');
+        assert.ok(packageJson.version === '1.1.0', 'package.json version must be 1.1.0');
+    });
+
+    // -------------------------------------------------------------
     // FINAL SUMMARY REPORT
     // -------------------------------------------------------------
     console.log('\n================================================================');

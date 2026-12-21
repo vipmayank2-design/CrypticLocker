@@ -27,6 +27,91 @@ contextBridge.exposeInMainWorld(
 
         },
 
+        openReleasesPage: () => {
+
+            return ipcRenderer.invoke(
+                'app:open-releases-page'
+            );
+
+        },
+
+        getAuthMode: () => {
+
+            return ipcRenderer.invoke(
+                'auth:get-auth-mode'
+            );
+
+        },
+
+        listUsbDrives: () => {
+
+            return ipcRenderer.invoke(
+                'usb:list-drives'
+            );
+
+        },
+
+        scanUsbKeyfiles: () => {
+
+            return ipcRenderer.invoke(
+                'usb:scan-keyfiles'
+            );
+
+        },
+
+        selectUsbKeyfile: () => {
+
+            return ipcRenderer.invoke(
+                'usb:select-keyfile'
+            );
+
+        },
+
+        selectUsbDirectory: () => {
+
+            return ipcRenderer.invoke(
+                'usb:select-directory'
+            );
+
+        },
+
+        getTwoFactorStatus: () => {
+
+            return ipcRenderer.invoke(
+                'usb:get-two-factor-status'
+            );
+
+        },
+
+        enableUsbTwoFactor: (password, targetDir) => {
+
+            return ipcRenderer.invoke(
+                'usb:enable-2fa',
+                password,
+                targetDir
+            );
+
+        },
+
+        disableUsbTwoFactor: (password, keyFilePath = null) => {
+
+            return ipcRenderer.invoke(
+                'usb:disable-2fa',
+                password,
+                keyFilePath
+            );
+
+        },
+
+        backupUsbKeyfile: (sourceKeyFilePath = null) => {
+
+            return ipcRenderer.invoke(
+                'usb:backup-keyfile',
+                sourceKeyFilePath
+            );
+
+        },
+
         checkVaultIntegrity: () => {
 
             return ipcRenderer.invoke(
@@ -66,11 +151,12 @@ contextBridge.exposeInMainWorld(
         },
 
 
-        unlockVault: (password) => {
+        unlockVault: (password, keyFilePath = null) => {
 
             return ipcRenderer.invoke(
                 'vault:unlock',
-                password
+                password,
+                keyFilePath
             );
 
         },
@@ -78,7 +164,8 @@ contextBridge.exposeInMainWorld(
 
         changePassword: (
             currentPassword,
-            newPassword
+            newPassword,
+            keyFilePath = null
         ) => {
 
             return ipcRenderer.invoke(
@@ -87,7 +174,9 @@ contextBridge.exposeInMainWorld(
 
                 currentPassword,
 
-                newPassword
+                newPassword,
+
+                keyFilePath
 
             );
 
@@ -123,20 +212,22 @@ contextBridge.exposeInMainWorld(
 
         },
 
-        verifyPassword: (password) => {
+        verifyPassword: (password, keyFilePath = null) => {
 
             return ipcRenderer.invoke(
                 'vault:verify-password',
-                password
+                password,
+                keyFilePath
             );
 
         },
 
-        deleteVault: (password) => {
+        deleteVault: (password, keyFilePath = null) => {
 
             return ipcRenderer.invoke(
                 'vault:delete-vault',
-                password
+                password,
+                keyFilePath
             );
 
         },

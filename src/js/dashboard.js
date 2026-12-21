@@ -2073,6 +2073,19 @@ async function loadApplicationSettings() {
         );
 
 
+        /*
+            USB 2-Factor Unlock status & toggle.
+        */
+
+        if (typeof loadTwoFactorStatus === 'function') {
+            await loadTwoFactorStatus();
+        }
+
+        if (typeof updateWhatsNewBadges === 'function') {
+            updateWhatsNewBadges();
+        }
+
+
     } catch (error) {
 
         console.error(
@@ -2183,7 +2196,11 @@ async function loadSettingsInformation() {
 
         if (aboutAppVersion) {
             aboutAppVersion.textContent =
-                `v${result.appVersion || '1.0.0'}`;
+                `v${result.appVersion || '1.1.0'}`;
+        }
+
+        if (typeof setInstalledAppVersion === 'function' && result.appVersion) {
+            setInstalledAppVersion(result.appVersion);
         }
 
 
@@ -2212,7 +2229,7 @@ async function loadSettingsInformation() {
 
         if (aboutAppVersion) {
             aboutAppVersion.textContent =
-                'v1.0.0';
+                'v1.1.0';
         }
 
     }
@@ -12520,6 +12537,762 @@ document.addEventListener('keydown', event => {
         if (capsuleImportOverlay && !capsuleImportOverlay.hidden) {
             closeCapsuleImportModal();
         }
+        if (usb2faEnableOverlay && !usb2faEnableOverlay.hidden) {
+            closeUsb2faEnableModal();
+        }
+        if (usb2faDisableOverlay && !usb2faDisableOverlay.hidden) {
+            closeUsb2faDisableModal();
+        }
+        if (whatsNewOverlay && !whatsNewOverlay.hidden) {
+            closeWhatsNewModal();
+        }
     }
 });
+
+/* =========================================
+   OFFLINE WHAT'S NEW & MANUAL UPDATE LINK
+========================================= */
+
+const WHATS_NEW_RELEASES = [
+    {
+        version: '1.1.0',
+        date: '2026-12-21',
+        title: 'USB 2-Factor Unlock & Unplug Auto-Lock',
+        items: [
+            'Added optional 2-Factor Mode: unlock with both your Master Password and a USB keyfile (CrypticLocker.clkey) — Normal password-only mode remains the default.',
+            'Cryptographic 2FA enforcement using a 120-byte CLKEY1 keyfile (512-bit secret + SHA-256 checksum) combined with your password via HMAC-SHA256 + scrypt.',
+            'Added Auto-Lock on USB Unplug toggle to immediately wipe the in-memory session key and lock the vault when the pen drive is removed.',
+            'Cross-platform USB drive detection & boot/EFI partition filtering (Windows, macOS, and Linux) so partitions like VTOYEFI/EFI do not clutter the drive picker.',
+            'Fixed Windows drive-root write error (EPERM) when creating CrypticLocker.clkey directly on a pen drive root.',
+            'Added Save Backup Copy for USB keyfiles, recovery-key 2FA reset safety, offline What\'s New notes, and manual GitHub Releases update link.'
+        ]
+    },
+    {
+        version: '1.0.0',
+        date: '2026-11-18',
+        title: 'Initial Open-Source Release',
+        items: [
+            '100% offline, zero-telemetry personal vault with AES-256-GCM encryption and scrypt key derivation (N=16384, r=8, p=1).',
+            'Full vault backup/restore (.clvault), secure capsule sharing (.clpack), quarantine recovery, and adaptive I/O acceleration.',
+            'Cross-platform builds for Windows (installer + portable), macOS (Intel + Apple Silicon DMG), and Linux (AppImage + .deb).'
+        ]
+    }
+];
+
+const aboutNavUnreadDot = document.getElementById('aboutNavUnreadDot');
+const aboutWhatsNewButton = document.getElementById('aboutWhatsNewButton');
+const aboutWhatsNewDot = document.getElementById('aboutWhatsNewDot');
+const settingsWhatsNewButton = document.getElementById('settingsWhatsNewButton');
+const settingsWhatsNewDot = document.getElementById('settingsWhatsNewDot');
+const checkForUpdatesButton = document.getElementById('checkForUpdatesButton');
+const whatsNewOverlay = document.getElementById('whatsNewOverlay');
+const whatsNewCurrentVersion = document.getElementById('whatsNewCurrentVersion');
+const whatsNewBody = document.getElementById('whatsNewBody');
+const whatsNewOpenReleasesBtn = document.getElementById('whatsNewOpenReleasesBtn');
+const whatsNewCloseBtn = document.getElementById('whatsNewCloseBtn');
+
+let installedAppVersion = WHATS_NEW_RELEASES[0].version;
+
+function setInstalledAppVersion(version) {
+    if (typeof version === 'string' && version.trim().length > 0) {
+        installedAppVersion = version.trim();
+        updateWhatsNewBadges();
+    }
+}
+
+function updateWhatsNewBadges() {
+    const lastSeen =
+        applicationSettings && typeof applicationSettings.lastSeenVersion === 'string'
+            ? applicationSettings.lastSeenVersion.trim()
+            : '';
+    const hasUnread = Boolean(installedAppVersion) && lastSeen !== installedAppVersion;
+
+    if (aboutNavUnreadDot) aboutNavUnreadDot.hidden = !hasUnread;
+    if (aboutWhatsNewDot) aboutWhatsNewDot.hidden = !hasUnread;
+    if (settingsWhatsNewDot) settingsWhatsNewDot.hidden = !hasUnread;
+}
+
+function renderWhatsNewContent() {
+    if (!whatsNewBody) return;
+    whatsNewBody.innerHTML = '';
+
+    WHATS_NEW_RELEASES.forEach((rel, index) => {
+        const card = document.createElement('div');
+        card.className = 'whats-new-release' + (index === 0 ? ' latest' : '');
+
+        const head = document.createElement('div');
+        head.className = 'whats-new-release-head';
+
+        const title = document.createElement('div');
+        title.className = 'whats-new-release-title';
+        title.textContent = `v${rel.version} — ${rel.title}`;
+
+        const date = document.createElement('span');
+        date.className = 'whats-new-release-date';
+        date.textContent = rel.date;
+
+        head.appendChild(title);
+        head.appendChild(date);
+
+        const list = document.createElement('ul');
+        list.className = 'whats-new-list';
+        rel.items.forEach(text => {
+            const li = document.createElement('li');
+            li.textContent = text;
+            list.appendChild(li);
+        });
+
+        card.appendChild(head);
+        card.appendChild(list);
+        whatsNewBody.appendChild(card);
+    });
+
+    if (whatsNewCurrentVersion) {
+        whatsNewCurrentVersion.textContent = `v${installedAppVersion}`;
+    }
+}
+
+async function markWhatsNewSeen() {
+    if (
+        !window.crypticLocker ||
+        typeof window.crypticLocker.updateSettings !== 'function'
+    ) {
+        return;
+    }
+    try {
+        const res = await window.crypticLocker.updateSettings({
+            lastSeenVersion: installedAppVersion
+        });
+        if (res && res.success && res.settings) {
+            applicationSettings = res.settings;
+            updateWhatsNewBadges();
+        }
+    } catch (err) {
+        console.error('Unable to mark release notes as seen:', err);
+    }
+}
+
+function openWhatsNewModal() {
+    if (!whatsNewOverlay) return;
+    renderWhatsNewContent();
+    whatsNewOverlay.hidden = false;
+    void markWhatsNewSeen();
+}
+
+function closeWhatsNewModal() {
+    if (!whatsNewOverlay) return;
+    whatsNewOverlay.hidden = true;
+}
+
+async function handleOpenReleasesPage(triggerBtn = null) {
+    if (
+        !window.crypticLocker ||
+        typeof window.crypticLocker.openReleasesPage !== 'function'
+    ) {
+        return;
+    }
+    if (triggerBtn) triggerBtn.disabled = true;
+    try {
+        const res = await window.crypticLocker.openReleasesPage();
+        if (res && res.success === false && typeof showCustomAlert === 'function') {
+            showCustomAlert({
+                title: 'Unable to Open Browser',
+                message: res.message || 'Visit GitHub Releases manually to check for updates.',
+                type: 'warning'
+            });
+        }
+    } catch (err) {
+        console.error('Failed to open releases page:', err);
+    } finally {
+        if (triggerBtn) triggerBtn.disabled = false;
+    }
+}
+
+if (aboutWhatsNewButton) {
+    aboutWhatsNewButton.addEventListener('click', openWhatsNewModal);
+}
+if (settingsWhatsNewButton) {
+    settingsWhatsNewButton.addEventListener('click', openWhatsNewModal);
+}
+if (whatsNewCloseBtn) {
+    whatsNewCloseBtn.addEventListener('click', closeWhatsNewModal);
+}
+if (whatsNewOverlay) {
+    whatsNewOverlay.addEventListener('click', (e) => {
+        if (e.target === whatsNewOverlay) closeWhatsNewModal();
+    });
+}
+if (checkForUpdatesButton) {
+    checkForUpdatesButton.addEventListener('click', () => {
+        void handleOpenReleasesPage(checkForUpdatesButton);
+    });
+}
+if (whatsNewOpenReleasesBtn) {
+    whatsNewOpenReleasesBtn.addEventListener('click', () => {
+        void handleOpenReleasesPage(whatsNewOpenReleasesBtn);
+    });
+}
+
+/* =========================================
+   USB 2-FACTOR UNLOCK & AUTO-LOCK CONTROLLER
+========================================= */
+
+const usb2faModePill = document.getElementById('usb2faModePill');
+const usb2faModeDescription = document.getElementById('usb2faModeDescription');
+const openEnableUsb2faButton = document.getElementById('openEnableUsb2faButton');
+const openDisableUsb2faButton = document.getElementById('openDisableUsb2faButton');
+const backupUsbKeyButton = document.getElementById('backupUsbKeyButton');
+const usb2faStatusRow = document.getElementById('usb2faStatusRow');
+const usb2faConnectionPill = document.getElementById('usb2faConnectionPill');
+const usb2faKeyfileDetails = document.getElementById('usb2faKeyfileDetails');
+const refreshUsb2faStatusButton = document.getElementById('refreshUsb2faStatusButton');
+const autoLockOnUsbRemoveToggle = document.getElementById('autoLockOnUsbRemoveToggle');
+const autoLockOnUsbDescription = document.getElementById('autoLockOnUsbDescription');
+
+const usb2faEnableOverlay = document.getElementById('usb2faEnableOverlay');
+const usb2faEnableFormStep = document.getElementById('usb2faEnableFormStep');
+const usb2faEnableSuccessStep = document.getElementById('usb2faEnableSuccessStep');
+const usb2faEnablePasswordInput = document.getElementById('usb2faEnablePasswordInput');
+const usb2faEnableRefreshDrivesBtn = document.getElementById('usb2faEnableRefreshDrivesBtn');
+const usb2faDriveList = document.getElementById('usb2faDriveList');
+const usb2faEnableBrowseDirBtn = document.getElementById('usb2faEnableBrowseDirBtn');
+const usb2faSelectedDirDisplay = document.getElementById('usb2faSelectedDirDisplay');
+const usb2faEnableAutoLockCheckbox = document.getElementById('usb2faEnableAutoLockCheckbox');
+const usb2faEnableError = document.getElementById('usb2faEnableError');
+const usb2faEnableCancelBtn = document.getElementById('usb2faEnableCancelBtn');
+const usb2faEnableConfirmBtn = document.getElementById('usb2faEnableConfirmBtn');
+const usb2faSavedPathBox = document.getElementById('usb2faSavedPathBox');
+const usb2faSuccessBackupBtn = document.getElementById('usb2faSuccessBackupBtn');
+const usb2faSuccessDoneBtn = document.getElementById('usb2faSuccessDoneBtn');
+
+const usb2faDisableOverlay = document.getElementById('usb2faDisableOverlay');
+const usb2faDisablePasswordInput = document.getElementById('usb2faDisablePasswordInput');
+const usb2faDisableKeyStatus = document.getElementById('usb2faDisableKeyStatus');
+const usb2faDisableBrowseKeyBtn = document.getElementById('usb2faDisableBrowseKeyBtn');
+const usb2faDisableError = document.getElementById('usb2faDisableError');
+const usb2faDisableCancelBtn = document.getElementById('usb2faDisableCancelBtn');
+const usb2faDisableConfirmBtn = document.getElementById('usb2faDisableConfirmBtn');
+
+let currentTwoFactorState = {
+    enabled: false,
+    connected: false,
+    connectedPath: null,
+    keyFileName: 'CrypticLocker.clkey',
+    hintLabel: null
+};
+let usb2faSelectedTargetDir = null;
+let usb2faDisableKeyPath = null;
+let usb2faLastCreatedKeyPath = null;
+
+function setUsbInlineError(el, message) {
+    if (!el) return;
+    if (!message) {
+        el.textContent = '';
+        el.hidden = true;
+    } else {
+        el.textContent = message;
+        el.hidden = false;
+    }
+}
+
+function updateTwoFactorSettingsUI(status) {
+    const enabled = !!(status && status.enabled === true);
+    const connected = !!(status && status.connected === true);
+    const autoLock =
+        typeof status?.autoLockOnUsbRemove === 'boolean'
+            ? status.autoLockOnUsbRemove
+            : (applicationSettings?.autoLockOnUsbRemove !== false);
+
+    currentTwoFactorState = {
+        enabled,
+        connected,
+        connectedPath: status?.connectedPath || null,
+        keyFileName: status?.keyFileName || 'CrypticLocker.clkey',
+        hintLabel: status?.hintLabel || 'USB Drive'
+    };
+
+    if (usb2faModePill) {
+        usb2faModePill.classList.remove('active', 'missing');
+        if (enabled) {
+            usb2faModePill.classList.add('active');
+            usb2faModePill.textContent = '2-Factor Active · Password + USB';
+        } else {
+            usb2faModePill.textContent = 'Master Password Only';
+        }
+    }
+
+    if (usb2faModeDescription) {
+        usb2faModeDescription.textContent = enabled
+            ? 'Ultra-Secure Mode is active. Both your Master Password and USB keyfile are required to unlock your vault.'
+            : 'Normal Mode is active. Enable 2-Factor Mode to require both your Master Password and a USB keyfile (CrypticLocker.clkey).';
+    }
+
+    if (openEnableUsb2faButton) openEnableUsb2faButton.hidden = enabled;
+    if (openDisableUsb2faButton) openDisableUsb2faButton.hidden = !enabled;
+    if (backupUsbKeyButton) backupUsbKeyButton.hidden = !enabled;
+    if (usb2faStatusRow) usb2faStatusRow.hidden = !enabled;
+
+    if (enabled) {
+        if (usb2faConnectionPill) {
+            usb2faConnectionPill.classList.remove('active', 'missing');
+            usb2faConnectionPill.classList.add(connected ? 'active' : 'missing');
+            usb2faConnectionPill.textContent = connected ? 'Connected' : 'Not Detected';
+        }
+        if (usb2faKeyfileDetails) {
+            usb2faKeyfileDetails.textContent = connected && status?.connectedPath
+                ? `${status.keyFileName || 'CrypticLocker.clkey'} · ${status.connectedPath}`
+                : `${status?.keyFileName || 'CrypticLocker.clkey'} · Expected on ${status?.hintLabel || 'USB Drive'}`;
+        }
+    }
+
+    if (autoLockOnUsbRemoveToggle) {
+        autoLockOnUsbRemoveToggle.checked = autoLock;
+        autoLockOnUsbRemoveToggle.disabled = !enabled;
+    }
+    if (autoLockOnUsbDescription) {
+        autoLockOnUsbDescription.textContent = enabled
+            ? 'Immediately lock the vault if your USB key drive is unplugged while unlocked'
+            : 'Enable USB 2-Factor Mode above to use automatic locking on USB unplug';
+    }
+}
+
+async function loadTwoFactorStatus() {
+    try {
+        if (
+            !window.crypticLocker ||
+            typeof window.crypticLocker.getTwoFactorStatus !== 'function'
+        ) {
+            return;
+        }
+        const result = await window.crypticLocker.getTwoFactorStatus();
+        if (result && result.success) {
+            updateTwoFactorSettingsUI(result);
+        }
+    } catch (err) {
+        console.error('Unable to load USB 2FA status:', err);
+    }
+}
+
+if (refreshUsb2faStatusButton) {
+    refreshUsb2faStatusButton.addEventListener('click', async () => {
+        refreshUsb2faStatusButton.disabled = true;
+        try {
+            await loadTwoFactorStatus();
+        } finally {
+            refreshUsb2faStatusButton.disabled = false;
+        }
+    });
+}
+
+if (autoLockOnUsbRemoveToggle) {
+    autoLockOnUsbRemoveToggle.addEventListener('change', async () => {
+        const previousValue = applicationSettings?.autoLockOnUsbRemove ?? true;
+        const nextValue = autoLockOnUsbRemoveToggle.checked;
+        autoLockOnUsbRemoveToggle.disabled = true;
+
+        try {
+            const result = await window.crypticLocker.updateSettings({
+                autoLockOnUsbRemove: nextValue
+            });
+
+            if (!result || result.success !== true) {
+                throw new Error(result?.message || 'Unable to save Auto-Lock on USB Unplug setting.');
+            }
+
+            applicationSettings = result.settings;
+            autoLockOnUsbRemoveToggle.checked = applicationSettings.autoLockOnUsbRemove === true;
+        } catch (err) {
+            console.error('Unable to save autoLockOnUsbRemove setting:', err);
+            autoLockOnUsbRemoveToggle.checked = previousValue;
+            if (typeof showCustomAlert === 'function') {
+                showCustomAlert({
+                    title: 'Settings Error',
+                    message: err.message || 'Unable to update Auto-Lock on USB Unplug setting.',
+                    type: 'danger'
+                });
+            }
+        } finally {
+            autoLockOnUsbRemoveToggle.disabled = !currentTwoFactorState.enabled;
+        }
+    });
+}
+
+async function handleBackupUsbKeyfile(preferredPath = null, triggerBtn = null) {
+    if (
+        !window.crypticLocker ||
+        typeof window.crypticLocker.backupUsbKeyfile !== 'function'
+    ) {
+        return;
+    }
+
+    if (triggerBtn) triggerBtn.disabled = true;
+    try {
+        const res = await window.crypticLocker.backupUsbKeyfile(preferredPath);
+        if (!res || res.canceled) {
+            return;
+        }
+        if (!res.success) {
+            if (typeof showCustomAlert === 'function') {
+                showCustomAlert({
+                    title: 'Backup Failed',
+                    message: res.message || 'Could not save a backup copy of your USB keyfile.',
+                    type: 'danger'
+                });
+            }
+            return;
+        }
+        if (typeof showCustomAlert === 'function') {
+            showCustomAlert({
+                title: 'Backup Keyfile Saved',
+                message: `Verified backup saved to:\n${res.backupPath}\n\nStore this copy in a separate secure location.`,
+                type: 'success'
+            });
+        }
+    } catch (err) {
+        console.error('USB keyfile backup error:', err);
+        if (typeof showCustomAlert === 'function') {
+            showCustomAlert({
+                title: 'Backup Error',
+                message: err.message || 'Unable to create backup keyfile.',
+                type: 'danger'
+            });
+        }
+    } finally {
+        if (triggerBtn) triggerBtn.disabled = false;
+    }
+}
+
+if (backupUsbKeyButton) {
+    backupUsbKeyButton.addEventListener('click', () => {
+        void handleBackupUsbKeyfile(currentTwoFactorState.connectedPath, backupUsbKeyButton);
+    });
+}
+
+/* ----- Enable Modal ----- */
+
+function updateSelectedEnableDirUI() {
+    if (!usb2faSelectedDirDisplay) return;
+    if (usb2faSelectedTargetDir) {
+        usb2faSelectedDirDisplay.hidden = false;
+        usb2faSelectedDirDisplay.textContent = `Keyfile will be saved to: ${usb2faSelectedTargetDir}`;
+    } else {
+        usb2faSelectedDirDisplay.hidden = true;
+        usb2faSelectedDirDisplay.textContent = '';
+    }
+}
+
+function renderUsbDriveList(drives) {
+    if (!usb2faDriveList) return;
+    usb2faDriveList.innerHTML = '';
+
+    if (!Array.isArray(drives) || drives.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'usb-drive-empty';
+        empty.textContent = 'No removable USB drives detected. Insert a pen drive or use Choose Custom Folder.';
+        usb2faDriveList.appendChild(empty);
+        return;
+    }
+
+    drives.forEach(drive => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'usb-drive-item' + (usb2faSelectedTargetDir === drive.mountPath ? ' selected' : '');
+
+        const info = document.createElement('div');
+        info.className = 'usb-drive-item-info';
+
+        const label = document.createElement('span');
+        label.className = 'usb-drive-item-label';
+        label.textContent = drive.label || drive.mountPath;
+
+        const pathLine = document.createElement('span');
+        pathLine.className = 'usb-drive-item-path';
+        const metaParts = [drive.mountPath];
+        if (drive.fileSystem) {
+            metaParts.push(drive.fileSystem);
+        }
+        if (Number.isFinite(drive.freeBytes) && drive.freeBytes > 0) {
+            metaParts.push(`${formatOperationBytes(drive.freeBytes)} free`);
+        }
+        pathLine.textContent = metaParts.join(' · ');
+
+        info.appendChild(label);
+        info.appendChild(pathLine);
+
+        const badge = document.createElement('span');
+        badge.className = 'usb-drive-type-badge' + (drive.removable ? '' : ' fixed');
+        badge.textContent = drive.removable ? 'USB' : 'Drive';
+
+        btn.appendChild(info);
+        btn.appendChild(badge);
+
+        btn.addEventListener('click', () => {
+            usb2faSelectedTargetDir = drive.mountPath;
+            usb2faDriveList.querySelectorAll('.usb-drive-item').forEach(el => {
+                el.classList.remove('selected');
+            });
+            btn.classList.add('selected');
+            updateSelectedEnableDirUI();
+            setUsbInlineError(usb2faEnableError, '');
+        });
+
+        usb2faDriveList.appendChild(btn);
+    });
+}
+
+async function refreshEnableDriveList() {
+    if (!usb2faDriveList) return;
+    usb2faDriveList.innerHTML = '<div class="usb-drive-empty">Scanning connected drives...</div>';
+    if (usb2faEnableRefreshDrivesBtn) usb2faEnableRefreshDrivesBtn.disabled = true;
+
+    try {
+        const res = await window.crypticLocker.listUsbDrives();
+        const drives = Array.isArray(res?.drives) ? res.drives : [];
+        if (!usb2faSelectedTargetDir) {
+            const firstRemovable = drives.find(d => d.removable);
+            if (firstRemovable) {
+                usb2faSelectedTargetDir = firstRemovable.mountPath;
+            }
+        }
+        renderUsbDriveList(drives);
+        updateSelectedEnableDirUI();
+    } catch (err) {
+        console.error('Failed to list drives:', err);
+        usb2faDriveList.innerHTML = '<div class="usb-drive-empty">Could not scan drives. Use Choose Custom Folder below.</div>';
+    } finally {
+        if (usb2faEnableRefreshDrivesBtn) usb2faEnableRefreshDrivesBtn.disabled = false;
+    }
+}
+
+function openUsb2faEnableModal() {
+    if (!usb2faEnableOverlay) return;
+    usb2faSelectedTargetDir = null;
+    usb2faLastCreatedKeyPath = null;
+    if (usb2faEnablePasswordInput) usb2faEnablePasswordInput.value = '';
+    if (usb2faEnableAutoLockCheckbox) {
+        usb2faEnableAutoLockCheckbox.checked =
+            applicationSettings?.autoLockOnUsbRemove !== false;
+    }
+    setUsbInlineError(usb2faEnableError, '');
+    updateSelectedEnableDirUI();
+    if (usb2faEnableFormStep) usb2faEnableFormStep.hidden = false;
+    if (usb2faEnableSuccessStep) usb2faEnableSuccessStep.hidden = true;
+    usb2faEnableOverlay.hidden = false;
+    void refreshEnableDriveList();
+    setTimeout(() => usb2faEnablePasswordInput?.focus(), 60);
+}
+
+function closeUsb2faEnableModal() {
+    if (!usb2faEnableOverlay) return;
+    usb2faEnableOverlay.hidden = true;
+    if (usb2faEnablePasswordInput) usb2faEnablePasswordInput.value = '';
+    setUsbInlineError(usb2faEnableError, '');
+}
+
+if (openEnableUsb2faButton) {
+    openEnableUsb2faButton.addEventListener('click', openUsb2faEnableModal);
+}
+if (usb2faEnableCancelBtn) {
+    usb2faEnableCancelBtn.addEventListener('click', closeUsb2faEnableModal);
+}
+if (usb2faSuccessDoneBtn) {
+    usb2faSuccessDoneBtn.addEventListener('click', closeUsb2faEnableModal);
+}
+if (usb2faEnableRefreshDrivesBtn) {
+    usb2faEnableRefreshDrivesBtn.addEventListener('click', () => {
+        void refreshEnableDriveList();
+    });
+}
+if (usb2faEnableOverlay) {
+    usb2faEnableOverlay.addEventListener('click', (e) => {
+        if (e.target === usb2faEnableOverlay) closeUsb2faEnableModal();
+    });
+}
+if (usb2faEnableBrowseDirBtn) {
+    usb2faEnableBrowseDirBtn.addEventListener('click', async () => {
+        try {
+            const res = await window.crypticLocker.selectUsbDirectory();
+            if (!res || res.canceled) return;
+            if (!res.success || !res.directory) {
+                setUsbInlineError(usb2faEnableError, res?.message || 'Unable to select folder.');
+                return;
+            }
+            usb2faSelectedTargetDir = res.directory;
+            if (usb2faDriveList) {
+                usb2faDriveList.querySelectorAll('.usb-drive-item').forEach(el => {
+                    el.classList.toggle('selected', false);
+                });
+            }
+            updateSelectedEnableDirUI();
+            setUsbInlineError(usb2faEnableError, '');
+        } catch (err) {
+            setUsbInlineError(usb2faEnableError, err.message || 'Unable to open folder selector.');
+        }
+    });
+}
+if (usb2faSuccessBackupBtn) {
+    usb2faSuccessBackupBtn.addEventListener('click', () => {
+        void handleBackupUsbKeyfile(usb2faLastCreatedKeyPath, usb2faSuccessBackupBtn);
+    });
+}
+if (usb2faEnableConfirmBtn) {
+    usb2faEnableConfirmBtn.addEventListener('click', async () => {
+        const pwd = usb2faEnablePasswordInput?.value || '';
+        setUsbInlineError(usb2faEnableError, '');
+
+        if (!pwd) {
+            setUsbInlineError(usb2faEnableError, 'Enter your current master password.');
+            usb2faEnablePasswordInput?.focus();
+            return;
+        }
+        if (!usb2faSelectedTargetDir) {
+            setUsbInlineError(usb2faEnableError, 'Select a USB drive or choose a folder for CrypticLocker.clkey.');
+            return;
+        }
+
+        const desiredAutoLock = usb2faEnableAutoLockCheckbox ? usb2faEnableAutoLockCheckbox.checked : true;
+        usb2faEnableConfirmBtn.disabled = true;
+        const btnLabel = usb2faEnableConfirmBtn.querySelector('span');
+        if (btnLabel) btnLabel.textContent = 'Enabling...';
+
+        try {
+            const result = await window.crypticLocker.enableUsbTwoFactor(
+                pwd,
+                usb2faSelectedTargetDir
+            );
+
+            if (!result || !result.success) {
+                setUsbInlineError(usb2faEnableError, result?.message || 'Unable to enable USB 2-Factor Mode.');
+                return;
+            }
+
+            // Persist user's chosen Auto-Lock on USB Unplug preference only after 2FA succeeds
+            const settingsRes = await window.crypticLocker.updateSettings({
+                autoLockOnUsbRemove: desiredAutoLock
+            });
+            if (settingsRes && settingsRes.success && settingsRes.settings) {
+                applicationSettings = settingsRes.settings;
+            }
+
+            if (usb2faEnablePasswordInput) usb2faEnablePasswordInput.value = '';
+            usb2faLastCreatedKeyPath = result.keyFilePath;
+            if (usb2faSavedPathBox) {
+                usb2faSavedPathBox.textContent = result.keyFilePath;
+            }
+            if (usb2faEnableFormStep) usb2faEnableFormStep.hidden = true;
+            if (usb2faEnableSuccessStep) usb2faEnableSuccessStep.hidden = false;
+
+            await loadTwoFactorStatus();
+        } catch (err) {
+            console.error('Enable USB 2FA error:', err);
+            setUsbInlineError(usb2faEnableError, err.message || 'Unable to enable USB 2-Factor Mode.');
+        } finally {
+            usb2faEnableConfirmBtn.disabled = false;
+            if (btnLabel) btnLabel.textContent = 'Enable 2-Factor Mode';
+        }
+    });
+}
+
+/* ----- Disable Modal ----- */
+
+function openUsb2faDisableModal() {
+    if (!usb2faDisableOverlay) return;
+    if (usb2faDisablePasswordInput) usb2faDisablePasswordInput.value = '';
+    usb2faDisableKeyPath = currentTwoFactorState.connectedPath || null;
+    if (usb2faDisableKeyStatus) {
+        usb2faDisableKeyStatus.textContent = usb2faDisableKeyPath
+            ? `Connected: ${usb2faDisableKeyPath}`
+            : 'Not detected — connect your pen drive or click Browse .clkey';
+    }
+    setUsbInlineError(usb2faDisableError, '');
+    usb2faDisableOverlay.hidden = false;
+    setTimeout(() => usb2faDisablePasswordInput?.focus(), 60);
+}
+
+function closeUsb2faDisableModal() {
+    if (!usb2faDisableOverlay) return;
+    usb2faDisableOverlay.hidden = true;
+    if (usb2faDisablePasswordInput) usb2faDisablePasswordInput.value = '';
+    setUsbInlineError(usb2faDisableError, '');
+}
+
+if (openDisableUsb2faButton) {
+    openDisableUsb2faButton.addEventListener('click', openUsb2faDisableModal);
+}
+if (usb2faDisableCancelBtn) {
+    usb2faDisableCancelBtn.addEventListener('click', closeUsb2faDisableModal);
+}
+if (usb2faDisableOverlay) {
+    usb2faDisableOverlay.addEventListener('click', (e) => {
+        if (e.target === usb2faDisableOverlay) closeUsb2faDisableModal();
+    });
+}
+if (usb2faDisableBrowseKeyBtn) {
+    usb2faDisableBrowseKeyBtn.addEventListener('click', async () => {
+        try {
+            const res = await window.crypticLocker.selectUsbKeyfile();
+            if (!res || res.canceled) return;
+            if (!res.success || !res.keyfile) {
+                setUsbInlineError(usb2faDisableError, res?.message || 'Invalid USB keyfile selected.');
+                return;
+            }
+            usb2faDisableKeyPath = res.keyfile.path;
+            if (usb2faDisableKeyStatus) {
+                usb2faDisableKeyStatus.textContent = `Selected: ${res.keyfile.path}`;
+            }
+            setUsbInlineError(usb2faDisableError, '');
+        } catch (err) {
+            setUsbInlineError(usb2faDisableError, err.message || 'Unable to select USB keyfile.');
+        }
+    });
+}
+if (usb2faDisableConfirmBtn) {
+    usb2faDisableConfirmBtn.addEventListener('click', async () => {
+        const pwd = usb2faDisablePasswordInput?.value || '';
+        setUsbInlineError(usb2faDisableError, '');
+
+        if (!pwd) {
+            setUsbInlineError(usb2faDisableError, 'Enter your current master password.');
+            usb2faDisablePasswordInput?.focus();
+            return;
+        }
+        if (!usb2faDisableKeyPath) {
+            setUsbInlineError(usb2faDisableError, 'Connect your USB pen drive or click Browse .clkey to select your keyfile.');
+            return;
+        }
+
+        usb2faDisableConfirmBtn.disabled = true;
+        const btnLabel = usb2faDisableConfirmBtn.querySelector('span');
+        if (btnLabel) btnLabel.textContent = 'Disabling...';
+
+        try {
+            const result = await window.crypticLocker.disableUsbTwoFactor(
+                pwd,
+                usb2faDisableKeyPath
+            );
+
+            if (!result || !result.success) {
+                setUsbInlineError(usb2faDisableError, result?.message || 'Unable to disable USB 2-Factor Mode.');
+                return;
+            }
+
+            closeUsb2faDisableModal();
+            await loadTwoFactorStatus();
+
+            if (typeof showCustomAlert === 'function') {
+                showCustomAlert({
+                    title: 'USB 2-Factor Mode Disabled',
+                    message: 'Your vault is now back in Normal Mode (Master Password only). You can re-enable USB 2FA anytime in Settings.',
+                    type: 'success'
+                });
+            }
+        } catch (err) {
+            console.error('Disable USB 2FA error:', err);
+            setUsbInlineError(usb2faDisableError, err.message || 'Unable to disable USB 2-Factor Mode.');
+        } finally {
+            usb2faDisableConfirmBtn.disabled = false;
+            if (btnLabel) btnLabel.textContent = 'Disable 2-Factor Mode';
+        }
+    });
+}
 

@@ -5,6 +5,21 @@ All notable changes to CrypticLocker will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-21
+
+### Added
+- **Optional USB 2-Factor Unlock Mode (`Master Password + USB Keyfile`)**: Normal password-only mode remains the default. Users who want hardware-backed 2FA can enable USB 2-Factor Mode in **Settings → Security**, which requires both their Master Password and a verified 120-byte `CrypticLocker.clkey` file (`CLKEY1` magic + version + 16-byte key ID + 64-byte CSPRNG secret + SHA-256 checksum).
+- **Cryptographic 2FA Key Wrapping**: When 2FA is active, the Vault Master Key (VMK) is wrapped using a key derived from both the password and USB keyfile secret via domain-separated HMAC-SHA256 + `scrypt` (`N=16384, r=8, p=1`). Neither the password alone nor the keyfile alone can decrypt the vault.
+- **Auto-Lock on USB Unplug Toggle**: When enabled (default ON while 2FA is active), CrypticLocker monitors the connected keyfile every 2 seconds, wipes the in-memory VMK immediately when the USB drive is removed, locks the vault, and displays a clear warning banner on the unlock screen.
+- **Cross-Platform USB Drive Detection (`Windows / macOS / Linux`)**: Zero native C++ dependencies. Detects mounted drives across Windows, macOS (`/Volumes`), and Linux (`/media`, `/run/media`, `/mnt`), reports available space via `fs.promises.statfs` / Windows CIM, and filters out small boot/EFI/recovery partitions (`<= 512 MB`, e.g., `VTOYEFI`, `EFI`, `ESP`, `RECOVERY`) plus macOS internal system volumes so users do not accidentally select hidden boot partitions.
+- **Keyfile Backup & Recovery Safety**: Added **Save Backup Copy** for creating verified `.clkey` backups, rejected saving keyfiles inside the vault directory, and ensured resetting via the permanent `CKRV-...` Recovery Key cleanly disables USB 2FA so users are never stranded if a USB drive is lost.
+- **Offline "What's New" Release Notes**: Added bundled local release notes with an unread indicator dot (`●`) in **About** and **Settings → About**, tracked locally via `lastSeenVersion` in `settings.json` with zero network calls.
+- **Manual Check for Updates Link**: Enabled **Check for Updates** in Settings to open the GitHub Releases page directly in the user's browser — zero background network requests or phone-homes.
+
+### Fixed
+- Fixed Windows drive-root `EPERM` error when calling `mkdir` on an existing root path (e.g., `E:\`) while writing `CrypticLocker.clkey`, and safely tolerated `EINVAL`/`EPERM`/`ENOSYS` on `fsync` for removable FAT/exFAT drivers (read-back byte verification always runs).
+- Avoided modifying `settings.json` if enabling USB 2FA fails due to an incorrect password.
+
 ## [1.0.0] - 2026-11-18
 
 ### Added

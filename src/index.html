@@ -83,6 +83,55 @@
                     </div>
 
 
+                    <!-- USB 2-Factor Keyfile Panel (shown only when 2FA is enabled on unlock) -->
+
+                    <div class="usb-2fa-panel" id="usb2faUnlockPanel" style="display:none;">
+
+                        <div class="usb-2fa-header">
+                            <div class="usb-2fa-title">
+                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                                    stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <path d="M12 2v12"></path>
+                                    <path d="M8 6l4-4 4 4"></path>
+                                    <path d="M6 14v2a6 6 0 0 0 12 0v-2"></path>
+                                    <circle cx="6" cy="12" r="2"></circle>
+                                    <circle cx="18" cy="12" r="2"></circle>
+                                </svg>
+                                <span>USB Keyfile (2-Factor Mode)</span>
+                            </div>
+                            <span class="usb-2fa-badge" id="usb2faStatusBadge">Checking...</span>
+                        </div>
+
+                        <p class="usb-2fa-status-text" id="usb2faStatusText">
+                            Scanning connected drives for CrypticLocker.clkey...
+                        </p>
+
+                        <div class="usb-2fa-matches" id="usb2faMatchesList" hidden></div>
+
+                        <div class="usb-2fa-actions">
+                            <button type="button" class="usb-2fa-action-btn" id="usb2faRefreshButton"
+                                data-tooltip="Re-scan connected USB drives">
+                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                                    stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <polyline points="23 4 23 10 17 10"></polyline>
+                                    <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+                                </svg>
+                                <span>Refresh</span>
+                            </button>
+
+                            <button type="button" class="usb-2fa-action-btn" id="usb2faBrowseButton"
+                                data-tooltip="Select CrypticLocker.clkey manually">
+                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                                    stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+                                </svg>
+                                <span>Browse .clkey</span>
+                            </button>
+                        </div>
+
+                    </div>
+
+
                     <div class="form-group" id="confirmPasswordGroup">
 
                         <label for="confirmPassword" class="password-label">
@@ -319,6 +368,10 @@
 
                         </div>
 
+                    </div>
+
+                    <div class="usb-2fa-notice" id="forgot2faNotice" style="display:none;">
+                        USB 2-Factor Mode is active. Resetting your password with your Recovery Key will disable USB 2FA so you can regain access even without your pen drive. You can re-enable it afterward in Settings.
                     </div>
 
                     <p class="form-error" id="forgotPasswordError"></p>

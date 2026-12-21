@@ -108,6 +108,7 @@
                     </svg>
 
                     <span>About</span>
+                    <span class="nav-unread-dot" id="aboutNavUnreadDot" hidden aria-hidden="true"></span>
 
                 </button>
 
@@ -1180,8 +1181,12 @@
 
                                 <div class="about-hero-title-row">
                                     <h2 class="about-app-title">CrypticLocker</h2>
-                                    <span class="about-version-badge" id="aboutAppVersion">v1.0.0</span>
+                                    <span class="about-version-badge" id="aboutAppVersion">v1.1.0</span>
                                     <span class="about-edition-badge">Zero-Knowledge Vault</span>
+                                    <button type="button" class="whats-new-pill-btn" id="aboutWhatsNewButton">
+                                        <span>What's New</span>
+                                        <span class="whats-new-dot" id="aboutWhatsNewDot" hidden aria-hidden="true"></span>
+                                    </button>
                                 </div>
 
                                 <p class="about-hero-tagline">
@@ -1756,6 +1761,96 @@
 
                             </div>
 
+
+                            <!-- Two-Factor Unlock (USB Pen Drive) -->
+
+                            <div class="settings-row usb-2fa-settings-row">
+
+                                <div class="settings-row-info">
+
+                                    <div class="usb-2fa-row-title">
+                                        <strong>Two-Factor Unlock (USB Pen Drive)</strong>
+                                        <span class="usb-mode-pill" id="usb2faModePill">Master Password Only</span>
+                                    </div>
+
+                                    <span id="usb2faModeDescription">
+                                        Normal Mode is active. Enable 2-Factor Mode to require both your Master Password and a USB keyfile (CrypticLocker.clkey).
+                                    </span>
+
+                                </div>
+
+                                <div class="usb-2fa-row-actions">
+                                    <button class="btn btn-secondary btn-md" type="button" id="backupUsbKeyButton" hidden>
+                                        <span>Save Backup Copy</span>
+                                    </button>
+
+                                    <button class="btn btn-primary btn-md" type="button" id="openEnableUsb2faButton">
+                                        <span>Enable USB 2FA</span>
+                                    </button>
+
+                                    <button class="btn btn-secondary btn-md" type="button" id="openDisableUsb2faButton" hidden>
+                                        <span>Disable 2FA</span>
+                                    </button>
+                                </div>
+
+                            </div>
+
+
+                            <!-- USB Keyfile Status (shown when 2FA is active) -->
+
+                            <div class="settings-row" id="usb2faStatusRow" hidden>
+
+                                <div class="settings-row-info">
+
+                                    <div class="usb-2fa-row-title">
+                                        <strong>Active USB Keyfile</strong>
+                                        <span class="usb-mode-pill" id="usb2faConnectionPill">Checking...</span>
+                                    </div>
+
+                                    <span id="usb2faKeyfileDetails">
+                                        CrypticLocker.clkey
+                                    </span>
+
+                                </div>
+
+                                <button class="btn btn-secondary btn-md" type="button" id="refreshUsb2faStatusButton"
+                                    data-tooltip="Re-check connected USB keyfile">
+                                    <span>Refresh Status</span>
+                                </button>
+
+                            </div>
+
+
+                            <!-- Auto-Lock on USB Unplug -->
+
+                            <div class="settings-row" id="autoLockOnUsbRow">
+
+                                <div class="settings-row-info">
+
+                                    <strong>
+                                        Auto-Lock on USB Unplug
+                                    </strong>
+
+                                    <span id="autoLockOnUsbDescription">
+                                        Immediately lock the vault if your USB key drive is unplugged while unlocked
+                                    </span>
+
+                                </div>
+
+                                <label class="settings-toggle">
+
+                                    <input type="checkbox" id="autoLockOnUsbRemoveToggle" checked>
+
+                                    <span class="settings-toggle-track">
+
+                                        <span class="settings-toggle-thumb"></span>
+
+                                    </span>
+
+                                </label>
+
+                            </div>
+
                         </div>
 
                     </div>
@@ -2087,7 +2182,7 @@
 
 
                                 <button class="btn btn-secondary btn-md" type="button" id="checkForUpdatesButton"
-                                    disabled data-tooltip="Update system will be available in a future version">
+                                    data-tooltip="Opens GitHub Releases in your browser (zero background network calls)">
 
                                     <svg viewBox="0 0 24 24">
                                         <path d="M20 6V11H15" />
@@ -2168,8 +2263,32 @@
 
 
                                 <div class="settings-value" id="applicationVersion">
-                                    1.0.0
+                                    1.1.0
                                 </div>
+
+                            </div>
+
+                            <!-- What's New -->
+
+                            <div class="settings-row">
+
+                                <div class="settings-row-info">
+
+                                    <strong>
+                                        Release Notes
+                                    </strong>
+
+                                    <span>
+                                        See what's new in this version (stored locally, 100% offline)
+                                    </span>
+
+                                </div>
+
+                                <button class="btn btn-secondary btn-md whats-new-settings-btn" type="button"
+                                    id="settingsWhatsNewButton">
+                                    <span>What's New</span>
+                                    <span class="whats-new-dot" id="settingsWhatsNewDot" hidden aria-hidden="true"></span>
+                                </button>
 
                             </div>
 
@@ -3470,6 +3589,225 @@
                 </button>
             </div>
         </div>
+    </div>
+
+    <!-- =====================================
+         USB 2-FACTOR ENABLE MODAL
+    ====================================== -->
+    <div class="delete-vault-overlay" id="usb2faEnableOverlay" role="dialog" aria-modal="true"
+        aria-labelledby="usb2faEnableTitle" hidden>
+
+        <div class="delete-vault-panel usb-2fa-modal">
+
+            <div class="delete-vault-step" id="usb2faEnableFormStep">
+
+                <div class="delete-vault-icon usb-2fa-modal-icon">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M12 2v12" />
+                        <path d="M8 6l4-4 4 4" />
+                        <path d="M6 14v2a6 6 0 0 0 12 0v-2" />
+                        <circle cx="6" cy="12" r="2" />
+                        <circle cx="18" cy="12" r="2" />
+                    </svg>
+                </div>
+
+                <h2 id="usb2faEnableTitle">Enable USB 2-Factor Mode</h2>
+
+                <p class="delete-vault-message">
+                    Require <strong>both</strong> your Master Password and a USB keyfile (<code>CrypticLocker.clkey</code>) to unlock your vault.
+                </p>
+
+                <div class="delete-vault-field usb-2fa-field">
+                    <label class="capsule-field-label" for="usb2faEnablePasswordInput">Current Master Password</label>
+                    <div class="delete-vault-input-wrapper">
+                        <input id="usb2faEnablePasswordInput" class="delete-vault-input" type="password"
+                            placeholder="Enter your master password" autocomplete="current-password">
+                        <button class="cp-eye toggle-password" type="button" data-target="usb2faEnablePasswordInput"
+                            tabindex="-1" aria-label="Toggle password visibility">
+                            <span class="eye-icon"></span>
+                        </button>
+                    </div>
+                </div>
+
+                <div class="delete-vault-field usb-2fa-field">
+                    <div class="usb-2fa-label-row">
+                        <label class="capsule-field-label">Select USB Drive or Folder</label>
+                        <button type="button" class="usb-inline-link-btn" id="usb2faEnableRefreshDrivesBtn">
+                            Refresh Drives
+                        </button>
+                    </div>
+
+                    <div class="usb-drive-list" id="usb2faDriveList">
+                        <div class="usb-drive-empty">Scanning connected drives...</div>
+                    </div>
+
+                    <button type="button" class="btn btn-secondary btn-md usb-browse-dir-btn"
+                        id="usb2faEnableBrowseDirBtn">
+                        <span>Choose Custom Folder...</span>
+                    </button>
+
+                    <div class="usb-selected-dir-pill" id="usb2faSelectedDirDisplay" hidden></div>
+                </div>
+
+                <div class="usb-modal-toggle-row">
+                    <span>Auto-Lock immediately when USB is unplugged</span>
+                    <label class="settings-toggle">
+                        <input type="checkbox" id="usb2faEnableAutoLockCheckbox" checked>
+                        <span class="settings-toggle-track">
+                            <span class="settings-toggle-thumb"></span>
+                        </span>
+                    </label>
+                </div>
+
+                <div class="capsule-security-notice usb-2fa-modal-notice">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                    </svg>
+                    <span>Keep a backup copy of <strong>CrypticLocker.clkey</strong> and your permanent <strong>CKRV-...</strong> Recovery Key safe. Your Recovery Key can restore access (and disable 2FA) if you lose your pen drive.</span>
+                </div>
+
+                <p class="delete-vault-error" id="usb2faEnableError" hidden></p>
+
+                <div class="delete-vault-actions">
+                    <button type="button" class="btn btn-secondary btn-md" id="usb2faEnableCancelBtn">
+                        <span>Cancel</span>
+                    </button>
+
+                    <button type="button" class="btn btn-primary btn-md" id="usb2faEnableConfirmBtn">
+                        <span>Enable 2-Factor Mode</span>
+                    </button>
+                </div>
+
+            </div>
+
+            <div class="delete-vault-step" id="usb2faEnableSuccessStep" hidden>
+
+                <div class="delete-vault-icon usb-2fa-modal-icon success">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" />
+                        <polyline points="22 4 12 14.01 9 11.01" />
+                    </svg>
+                </div>
+
+                <h2>USB 2-Factor Mode Enabled</h2>
+
+                <p class="delete-vault-message">
+                    Your keyfile has been created and verified. Keep this USB drive safe — it is now required alongside your Master Password to unlock your vault.
+                </p>
+
+                <div class="usb-saved-path-box" id="usb2faSavedPathBox"></div>
+
+                <div class="delete-vault-actions">
+                    <button type="button" class="btn btn-secondary btn-md" id="usb2faSuccessBackupBtn">
+                        <span>Save Backup Copy</span>
+                    </button>
+
+                    <button type="button" class="btn btn-primary btn-md" id="usb2faSuccessDoneBtn">
+                        <span>Done</span>
+                    </button>
+                </div>
+
+            </div>
+
+        </div>
+
+    </div>
+
+    <!-- =====================================
+         USB 2-FACTOR DISABLE MODAL
+    ====================================== -->
+    <div class="delete-vault-overlay" id="usb2faDisableOverlay" role="dialog" aria-modal="true"
+        aria-labelledby="usb2faDisableTitle" hidden>
+
+        <div class="delete-vault-panel usb-2fa-modal">
+
+            <div class="delete-vault-step">
+
+                <div class="delete-vault-icon delete-vault-icon-lock">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <rect x="5" y="10" width="14" height="10" rx="2" />
+                        <path d="M8 10V7A4 4 0 0 1 16 7V10" />
+                    </svg>
+                </div>
+
+                <h2 id="usb2faDisableTitle">Disable USB 2-Factor Mode</h2>
+
+                <p class="delete-vault-message">
+                    Your vault will return to <strong>Normal Mode</strong> (Master Password only). Verify your Master Password and connected USB keyfile to continue.
+                </p>
+
+                <div class="delete-vault-field usb-2fa-field">
+                    <label class="capsule-field-label" for="usb2faDisablePasswordInput">Current Master Password</label>
+                    <div class="delete-vault-input-wrapper">
+                        <input id="usb2faDisablePasswordInput" class="delete-vault-input" type="password"
+                            placeholder="Enter your master password" autocomplete="current-password">
+                        <button class="cp-eye toggle-password" type="button" data-target="usb2faDisablePasswordInput"
+                            tabindex="-1" aria-label="Toggle password visibility">
+                            <span class="eye-icon"></span>
+                        </button>
+                    </div>
+                </div>
+
+                <div class="usb-disable-key-box">
+                    <div class="usb-disable-key-info">
+                        <strong>USB Keyfile</strong>
+                        <span id="usb2faDisableKeyStatus">Checking connection...</span>
+                    </div>
+                    <button type="button" class="btn btn-secondary btn-md" id="usb2faDisableBrowseKeyBtn">
+                        <span>Browse .clkey</span>
+                    </button>
+                </div>
+
+                <p class="delete-vault-error" id="usb2faDisableError" hidden></p>
+
+                <div class="delete-vault-actions">
+                    <button type="button" class="btn btn-secondary btn-md" id="usb2faDisableCancelBtn">
+                        <span>Cancel</span>
+                    </button>
+
+                    <button type="button" class="btn btn-danger btn-md" id="usb2faDisableConfirmBtn">
+                        <span>Disable 2-Factor Mode</span>
+                    </button>
+                </div>
+
+            </div>
+
+        </div>
+
+    </div>
+
+    <!-- =====================================
+         WHAT'S NEW (OFFLINE RELEASE NOTES)
+    ====================================== -->
+    <div class="delete-vault-overlay" id="whatsNewOverlay" role="dialog" aria-modal="true"
+        aria-labelledby="whatsNewTitle" hidden>
+
+        <div class="delete-vault-panel whats-new-modal">
+
+            <div class="whats-new-header">
+                <div>
+                    <h2 id="whatsNewTitle">What's New in CrypticLocker</h2>
+                    <p class="whats-new-subtitle">Stored locally inside the app — zero network calls.</p>
+                </div>
+                <span class="about-version-badge" id="whatsNewCurrentVersion">v1.1.0</span>
+            </div>
+
+            <div class="whats-new-body" id="whatsNewBody"></div>
+
+            <div class="delete-vault-actions whats-new-actions">
+                <button type="button" class="btn btn-secondary btn-md" id="whatsNewOpenReleasesBtn">
+                    <span>View Releases on GitHub</span>
+                </button>
+                <button type="button" class="btn btn-primary btn-md" id="whatsNewCloseBtn">
+                    <span>Got it</span>
+                </button>
+            </div>
+
+        </div>
+
     </div>
 
     <script src="js/dashboard.js"></script>
